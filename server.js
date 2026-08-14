@@ -4,13 +4,16 @@
  * Zero dependencies. Serves the game over HTTP and relays multiplayer traffic
  * over a hand-rolled WebSocket. Run:  node server.js [port]
  *
- * Three formats share one room:
+ * Four formats share one room:
  *   race    — everyone runs their own campaign on identical seeded levels.
  *   bracket — single-elimination 1v1 tournament in one shared arena.
  *   teams   — blue vs red in one shared arena, last team standing wins the round.
+ *   coop    — the whole party against the campaign in one shared arena.
  *
  * bracket and teams are the same match engine: two sides, first to N round wins.
  * The bracket is just a wrapper that feeds it pairs and advances the winner.
+ * coop is a second engine over the same arena: rounds are campaign levels, and
+ * progress is monotonic instead of first-to-N.
  * The server owns tournament structure and every tally; a designated client (the
  * "arena host") owns the physics and reports round outcomes.
  */
@@ -26,12 +29,14 @@ const ROOT = __dirname;
 const MAX_RACERS = 4;            // race has four lanes
 const MAX_PLAYERS = 8;           // pvp arena holds eight
 const TOTAL_LEVELS = 20;
-const FORMATS = ['race', 'bracket', 'teams'];
+const FORMATS = ['race', 'coop', 'bracket', 'teams'];
 const MATCH_TARGET = { bracket: 3, teams: 5 };   // round wins needed to take a match
 const ROUND_DUR = 75;            // seconds before a round is decided on bodies alive
 const ROUND_LOCK = 1.3;          // frozen countdown at the start of each round
 const GAP_ROUND = 3400;          // ms of scoreboard between rounds
 const GAP_MATCH = 5200;          // ms of bracket screen between matches
+const COOP_LIVES = 3;            // per player, per campaign — same as solo
+const COOP_STALL = 300000;       // ms: only a wedged arena host should ever hit this
 
 // ------------------------------------------------------------------ static
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'application/javascript; charset=utf-8',
@@ -166,7 +171,7 @@ function rosterMsg() {
     players: [...clients.values()].sort((a, b) => a.slot - b.slot || a.id - b.id).map(c => ({
       id: c.id, name: c.name, slot: c.slot, racer: inPlay(c), ready: c.ready, team: c.team,
       level: c.level, score: c.score, lives: c.lives, out: c.out, done: c.done,
-      frags: c.frags, deaths: c.deaths
+      frags: c.frags, deaths: c.deaths, tk: c.tk
     })) };
 }
 function broadcast(obj, exceptId) {
@@ -208,7 +213,7 @@ function startRace() {
 
 function resetScores(c) {
   c.level = 0; c.score = 0; c.lives = 3; c.out = false; c.done = false;
-  c.grid = null; c.snap = null; c.ready = false; c.frags = 0; c.deaths = 0;
+  c.grid = null; c.snap = null; c.ready = false; c.frags = 0; c.deaths = 0; c.tk = 0;
 }
 
 // ------------------------------------------------------------------ pvp
@@ -256,7 +261,13 @@ function publicBracket() {
 }
 function pvpState() {
   return { t: 'pvp', kind: pvp.kind, arenaHost: pvp.arenaHost, target: pvp.target,
-           match: publicMatch(pvp.match), bracket: publicBracket() };
+           match: publicMatch(pvp.match), bracket: publicBracket(),
+           campaign: pvp.campaign ? { level: pvp.campaign.level, score: pvp.campaign.score } : null };
+}
+/** is a round/level actually being played right now? */
+function pvpLive() {
+  if (!pvp) return false;
+  return pvp.campaign ? pvp.campaign.live : !!(pvp.match && pvp.match.live);
 }
 
 function startPvp(kind) {
@@ -395,11 +406,88 @@ function handleMatchDropout() {
   later(900, () => { if (pvp && pvp.match === m) beginRound(); });
 }
 
+// ------------------------------------------------------------------ co-op engine
+/* Same arena, same relays, same arena-host election as the versus formats. What
+ * differs is the shape of the contest: a round is a campaign level, the outcome
+ * is cleared-or-wiped rather than a winning side, and the run ends when the last
+ * level falls or the last life does. Lives are per player and spend the same as
+ * they do in solo; the arena host reports the deaths, this file decides what
+ * they cost. */
+function coopParty() { return players().filter(c => c.lives > 0); }
+
+function startCoop() {
+  const ps = players();
+  if (!ps.length) return false;
+  clearTimers();
+  phase = 'pvp'; standings = [];
+  for (const c of clients.values()) { resetScores(c); c.lives = COOP_LIVES; }
+  pvp = { kind: 'coop', arenaHost: hostId(), target: TOTAL_LEVELS,
+          bracket: null, match: null, elim: [], champion: 0, teamWins: [0, 0],
+          lastW: null, roundMsg: null,
+          campaign: { level: 0, score: 0, cleared: false, live: false, retry: false, gen: 0 } };
+  broadcast(pvpState());
+  console.log('co-op campaign started,', ps.length, 'players');
+  later(1400, coopBeginLevel);
+  return true;
+}
+
+function coopBeginLevel() {
+  const cp = pvp && pvp.campaign;
+  if (!cp) return;
+  const ids = coopParty().map(c => c.id);
+  if (!ids.length) { finishPvp(); return; }
+  cp.live = true; cp.gen++;
+  pvp.arenaHost = hostId();               // may be a player who is out of lives
+  const team = {};
+  for (const id of ids) team[id] = 0;     // one side: everybody
+  const msg = { t: 'round', seed: makeSeed(), level: cp.level, round: cp.level + 1,
+                wins: [0, 0], lock: ROUND_LOCK, arenaHost: pvp.arenaHost,
+                ids, team, target: TOTAL_LEVELS, label: 'LEVEL ' + (cp.level + 1),
+                retry: cp.retry ? 1 : 0 };
+  pvp.roundMsg = msg; pvp.lastW = null;
+  broadcast(msg);
+  // belt and braces, exactly as in the versus engine: if the arena host wedges,
+  // replay the level rather than hanging the room forever. Pinned to this
+  // level's generation so a stale timer cannot cut a later attempt short.
+  const gen = cp.gen;
+  later(COOP_STALL, () => {
+    if (pvp && pvp.campaign === cp && cp.live && cp.gen === gen) {
+      coopLevelEnd(pvp.arenaHost, false, 'stalled');
+    }
+  });
+}
+
+function coopLevelEnd(fromId, cleared, reason) {
+  const cp = pvp && pvp.campaign;
+  if (!cp || !cp.live || fromId !== pvp.arenaHost) return;
+  cp.live = false;
+  if (cleared) { cp.level++; cp.score += 250; cp.retry = false; }
+  else cp.retry = true;
+  const done = cleared && cp.level >= TOTAL_LEVELS;
+  if (done) cp.cleared = true;
+  const survivors = coopParty().length;
+  broadcast({ t: 'lres', cleared: cleared ? 1 : 0, level: cp.level, score: cp.score,
+              reason: reason || '', done: done ? 1 : 0 });
+  pushRoster();
+  console.log(`  level ${cp.level + (cleared ? 0 : 1)} ${cleared ? 'cleared' : 'lost'}`
+    + ` (${reason || 'in the arena'}) — ${survivors} still have lives`);
+  later(GAP_ROUND, () => {
+    if (!pvp || pvp.campaign !== cp) return;
+    if (done || !survivors) finishPvp(); else coopBeginLevel();
+  });
+}
+
 function finishPvp() {
   if (!pvp) return;
   clearTimers();
   const kind = pvp.kind, teamWins = pvp.teamWins.slice(), champion = pvp.champion || 0;
-  if (kind === 'bracket') {
+  const cp = pvp.campaign;
+  if (kind === 'coop') {
+    standings = players().slice()
+      .sort((a, b) => (b.frags - a.frags) || (b.score - a.score) || (a.deaths - b.deaths))
+      .map((c, i) => ({ place: i + 1, id: c.id, name: c.name, team: 0, frags: c.frags,
+                        deaths: c.deaths, tk: c.tk, score: c.score, lives: c.lives }));
+  } else if (kind === 'bracket') {
     const order = [];
     if (champion && clients.has(champion)) order.push(champion);
     for (let i = pvp.elim.length - 1; i >= 0; i--) if (!order.includes(pvp.elim[i])) order.push(pvp.elim[i]);
@@ -417,7 +505,10 @@ function finishPvp() {
   }
   phase = 'results'; resultKind = kind; pvp = null;
   lastResults = { t: 'results', kind, standings, teamWins, champion,
-                  championName: champion ? nameOf(champion) : '' };
+                  championName: champion ? nameOf(champion) : '',
+                  cleared: cp && cp.cleared ? 1 : 0,
+                  level: cp ? Math.min(cp.level, TOTAL_LEVELS - 1) : 0,
+                  partyScore: cp ? cp.score : 0 };
   broadcast(lastResults);
   pushRoster();
   console.log('tournament over ->', standings.map(s => `${s.place}. ${s.name}`).join('  |  '));
@@ -437,7 +528,7 @@ function attach(socket) {
   const slot = freeSlot();
   const c = {
     id, socket, slot, name: 'tank' + id, ready: false, team: slot >= 0 ? slot % 2 : 0,
-    level: 0, score: 0, lives: 3, out: false, done: false, frags: 0, deaths: 0,
+    level: 0, score: 0, lives: 3, out: false, done: false, frags: 0, deaths: 0, tk: 0,
     grid: null, snap: null, alive: true,
     raw(frame) { if (!c.alive) return; try { socket.write(frame); } catch (e) { drop(); } },
     send(obj) { c.raw(encodeFrame(JSON.stringify(obj))); }
@@ -472,6 +563,17 @@ function attach(socket) {
 }
 
 function onPvpDrop(id) {
+  if (pvp.campaign) {
+    // A player who drops mid-level leaves an undriven hulk in the arena until the
+    // level resolves — better than replaying a level because somebody's wifi
+    // blinked. They are simply not in the next level's spawn list.
+    if (!players().length) { finishPvp(); return; }
+    if (pvp.arenaHost !== id) return;
+    pvp.arenaHost = hostId();
+    if (pvp.campaign.live) { pvp.campaign.live = false; later(900, coopBeginLevel); }
+    else broadcast(pvpState());
+    return;
+  }
   if (pvp.match && pvp.match.ids.includes(id)) { handleMatchDropout(); return; }
   if (players().length < 2) { finishPvp(); return; }
   if (pvp.arenaHost === id) {
@@ -499,7 +601,7 @@ function handle(c, m) {
         }
       } else if (phase === 'pvp' && pvp) {
         c.send(pvpState());
-        if (pvp.roundMsg && pvp.match && pvp.match.live) c.send(pvp.roundMsg);
+        if (pvp.roundMsg && pvpLive()) c.send(pvp.roundMsg);
       }
       pushRoster();
       console.log(`+ ${c.name} joined as ${inPlay(c) ? 'player slot ' + c.slot : 'spectator'} (${clients.size} connected)`);
@@ -518,11 +620,13 @@ function handle(c, m) {
     case 'team':
       if (phase === 'lobby') { c.team = m.v ? 1 : 0; pushRoster(); }
       break;
-    case 'start':
+    case 'start': {
       if (c.id !== hostId() || phase === 'racing' || phase === 'pvp') break;
-      if (format === 'race') startRace();
-      else if (!startPvp(format)) c.send({ t: 'note', msg: 'need at least 2 players for that', color: '#ff6b6b' });
+      if (format === 'race') { startRace(); break; }
+      const started = format === 'coop' ? startCoop() : startPvp(format);
+      if (!started) c.send({ t: 'note', msg: 'need at least 2 players for that', color: '#ff6b6b' });
       break;
+    }
     case 'lobby':
       if (c.id === hostId() && phase === 'results') backToLobby();
       break;
@@ -572,15 +676,33 @@ function handle(c, m) {
       broadcast(Object.assign({ t: 'w' }, m), c.id);
       break;
     case 'rend':
-      if (phase !== 'pvp' || !pvp) break;
+      if (phase !== 'pvp' || !pvp || pvp.campaign) break;
       onRoundEnd(c.id, m.win, m.reason);
       break;
-    case 'frag': {
+    case 'lend':                                  // co-op: a level was cleared or lost
+      if (phase !== 'pvp' || !pvp || !pvp.campaign) break;
+      coopLevelEnd(c.id, !!m.cleared, m.reason);
+      break;
+    case 'frag': {                                // a PLAYER tank died
       if (phase !== 'pvp' || !pvp || c.id !== pvp.arenaHost) break;
       const v = clients.get(m.v), k = clients.get(m.k);
       if (v) v.deaths++;
-      if (k && k !== v) k.frags++;
+      if (pvp.campaign) {
+        // in co-op a life is the only currency, and shooting your own side is
+        // not a frag — it is a statistic you have to live with
+        if (v && v.lives > 0) v.lives--;
+        if (k && k !== v) k.tk++;
+      } else if (k && k !== v) k.frags++;
       broadcast({ t: 'frag', v: m.v, k: m.k });
+      pushRoster();
+      break;
+    }
+    case 'ekill': {                               // co-op: an ENEMY tank died
+      if (phase !== 'pvp' || !pvp || !pvp.campaign || c.id !== pvp.arenaHost) break;
+      const pts = Math.max(0, Math.min(2000, m.p | 0));
+      pvp.campaign.score += pts;
+      const k = clients.get(m.k | 0);
+      if (k) { k.frags++; k.score += pts; }
       pushRoster();
       break;
     }
@@ -607,6 +729,7 @@ server.listen(PORT, () => {
   for (const i of ips()) console.log(`  friends (${i.name}):`.padEnd(20) + `http://${i.addr}:${PORT}`);
   console.log(bar);
   console.log('  RACE     4 racers, own runs, same seeded levels.');
+  console.log('  CO-OP    up to 8 players, one arena, all ' + TOTAL_LEVELS + ' levels, 3 lives each.');
   console.log('  BRACKET  up to 8 players, single-elim 1v1, first to 3 rounds.');
   console.log('  TEAMS    up to 8 players, blue vs red, first to 5 rounds.');
   console.log('  The host picks the format in the lobby. Ctrl-C to shut it down.\n');

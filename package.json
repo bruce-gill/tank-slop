@@ -1,0 +1,18 @@
+{
+  "name": "tank-slop",
+  "version": "1.0.0",
+  "description": "Wii Tanks tribute in one HTML file, with a zero-dependency LAN race server: 4 players, 4 separate runs, same seeded levels, live spectator views.",
+  "keywords": ["game", "canvas", "multiplayer", "websocket", "lan-party"],
+  "license": "MIT",
+  "author": "Bruce Gill",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bruce-gill/tank-slop.git"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -21,7 +21,8 @@ One person hosts. You need [Node](https://nodejs.org) 18+ (no `npm install` — 
 are no dependencies):
 
 ```bash
-node server.js          # or: node server.js 3000  to pick a port
+node server.js          # or: npm start
+node server.js 3000     # pick a port
 ```
 
 It prints the URLs to hand out:

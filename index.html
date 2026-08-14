@@ -286,7 +286,9 @@ function killTank(t,killer){
   t.alive=false;
   boomSmall(t.x,t.y,t.def.color);
   SFX.pop(); shake=Math.max(shake,9);
-  // PVP owns its own scoring, lives and round flow — see net.js
+  // mode 'pvp' is the shared networked arena — the duels, the team battle AND the
+  // co-op campaign. All three own their own scoring, lives and round flow, and
+  // only the arena host is allowed to report any of it. See net.js.
   if(G.mode==='pvp'){ if(window.pvpOnKill) pvpOnKill(t,killer); return; }
   if(t.isPlayer){
     SFX.dead();
@@ -507,13 +509,34 @@ function spawnLevel(){
   }
   if(G.mode==='vs') return;
 
-  const list=LEVELS[Math.min(G.level, LEVELS.length-1)].slice();
-  if(G.level>=LEVELS.length){ // endless: escalate
+  spawnWave(waveFor(G.level, 1), cells, tanks.map(t=>({x:t.x, y:t.y})));
+  G.levelClear=0; G.roundEnd=0;
+  if(window.netOnLevel) netOnLevel();
+}
+
+/** The enemy roster for a campaign level. Past the authored ladder it escalates
+ *  forever. A bigger party gets a bigger wave — three brown tanks is not a fight
+ *  for four people — built by repeating the level's OWN types, so level 3 with a
+ *  crowd still feels like level 3 and not like level 11. */
+function waveFor(level, party){
+  const list=LEVELS[Math.min(level, LEVELS.length-1)].slice();
+  if(level>=LEVELS.length){ // endless: escalate
     const pool=['ash','teal','yellow','pink','green','purple','white','black'];
-    const extra=Math.min(4, 1+Math.floor((G.level-LEVELS.length)/2));
+    const extra=Math.min(4, 1+Math.floor((level-LEVELS.length)/2));
     for(let i=0;i<extra;i++) list.push(pool[srint(pool.length)]);
   }
-  const far=cells.filter(cc=>{ const p=at(cc.c,cc.r); return Math.hypot(p.x-p1s.x,p.y-p1s.y)>330; });
+  const base=list.slice(), crowd=clamp((party||1)-2, 0, 6);
+  for(let i=0;i<crowd;i++) list.push(base[i%base.length]);
+  return list;
+}
+
+/** Drop a wave into the arena, clear of wherever the players just spawned.
+ *  Placement draws from LRNG, so in a shared arena every machine puts every
+ *  enemy in the same cell without the map ever going over the wire. */
+function spawnWave(list, cells, anchors){
+  const at=cellAt;
+  const far=cells.filter(cc=>{ const p=at(cc.c,cc.r);
+    return anchors.every(a=>Math.hypot(p.x-a.x,p.y-a.y)>330); });
   const pool = far.length>=list.length? far : cells;
   for(const key of list){
     let spot=null;
@@ -526,8 +549,6 @@ function spawnLevel(){
     if(!spot) spot=at(COLS-3,Math.floor(ROWS/2));
     tanks.push(makeTank(key,spot.x,spot.y,false));
   }
-  G.levelClear=0; G.roundEnd=0;
-  if(window.netOnLevel) netOnLevel();
 }
 function startGame(mode){
   G.mode=mode; G.level=0; G.lives=mode==='2p'?5:3; G.score=0; G.vsScore=[0,0];
@@ -726,6 +747,13 @@ function drawTank(t){
   if(t.isPlayer){
     ctx.fillStyle=c; ctx.font='bold 10px ui-monospace,monospace'; ctx.textAlign='center';
     ctx.fillText(t.label||t.def.name, t.x, t.y-24);
+    // In a co-op arena the whole party is the same friendly blue, so the one
+    // thing you cannot afford to lose track of is which tank is yours.
+    if(t.you){
+      ctx.fillStyle='#ffffff'; ctx.beginPath();
+      ctx.moveTo(t.x,t.y-30); ctx.lineTo(t.x-6,t.y-39); ctx.lineTo(t.x+6,t.y-39);
+      ctx.closePath(); ctx.fill();
+    }
   }
 }
 function drawBullet(b){
@@ -814,40 +842,44 @@ function drawMenu(){
   ctx.fillText('1  SOLO      2  CO-OP      3  VERSUS  (same keyboard)', W/2, 246);
   const served = location.protocol==='http:'||location.protocol==='https:';
   ctx.fillStyle= served ? '#5ee27a' : '#5f6874';
-  ctx.fillText('4  LAN RACE  —  4 players, own runs, same levels, watch live', W/2, 272);
+  ctx.fillText('4  LAN RACE   —  4 players, own runs, same levels, watch live', W/2, 270);
   ctx.fillStyle= served ? '#ff6ec7' : '#5f6874';
-  ctx.fillText('5  LAN PVP   —  8 players, one arena: 1v1 bracket or team battle', W/2, 296);
+  ctx.fillText('5  LAN PVP    —  8 players, one arena: 1v1 bracket or team battle', W/2, 292);
+  ctx.fillStyle= served ? '#4aa3ff' : '#5f6874';
+  ctx.fillText('6  LAN CO-OP  —  8 players, one arena, all 20 levels together', W/2, 314);
 
   ctx.textAlign='left'; ctx.font='14px ui-monospace,monospace';
   const L=W/2-430, R=W/2+30;
-  ctx.fillStyle='#4aa3ff'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 1', L, 326);
+  ctx.fillStyle='#4aa3ff'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 1', L, 344);
   ctx.fillStyle='#c3cad4'; ctx.font='14px ui-monospace,monospace';
   ['WASD ......... drive','MOUSE ........ aim','CLICK / SPACE  shoot','E ............ drop mine']
-    .forEach((s,i)=>ctx.fillText(s,L,352+i*23));
-  ctx.fillStyle='#ff6ec7'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 2', R, 326);
+    .forEach((s,i)=>ctx.fillText(s,L,370+i*23));
+  ctx.fillStyle='#ff6ec7'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 2', R, 344);
   ctx.fillStyle='#c3cad4'; ctx.font='14px ui-monospace,monospace';
   ['ARROWS ....... drive + aim','RIGHT SHIFT .. shoot','/ ............ drop mine','(or plug in a 2nd gamepad)']
-    .forEach((s,i)=>ctx.fillText(s,R,352+i*23));
+    .forEach((s,i)=>ctx.fillText(s,R,370+i*23));
 
   ctx.fillStyle='#7f8896'; ctx.font='14px ui-monospace,monospace';
-  ctx.fillText('GAMEPADS: left stick drive, right stick aim, RT shoot, B mine. Pad 1 = P1, pad 2 = P2.', L, 452);
+  ctx.fillText('GAMEPADS: left stick drive, right stick aim, RT shoot, B mine. Pad 1 = P1, pad 2 = P2.', L, 470);
   ctx.fillStyle='#ffd166';
-  ctx.fillText('RULES: bullets bounce off steel. wood blocks shatter. FRIENDLY FIRE IS ON. your own mine will', L, 482);
-  ctx.fillText('absolutely kill you. clear every enemy tank to advance. 20 hand-built levels, then it never stops.', L, 502);
+  ctx.fillText('RULES: bullets bounce off steel. wood blocks shatter. FRIENDLY FIRE IS ON. your own mine will', L, 498);
+  ctx.fillText('absolutely kill you. clear every enemy tank to advance. 20 hand-built levels, then it never stops.', L, 518);
   ctx.fillStyle='#ff6ec7';
-  ctx.fillText('LAN PVP: everyone spawns in ONE arena. BRACKET = single-elim 1v1, first to 3 rounds. TEAMS =', L, 530);
-  ctx.fillText('blue vs red, last team standing takes the round, first to 5. No respawns. No lives. No mercy.', L, 550);
+  ctx.fillText('LAN PVP: BRACKET = single-elim 1v1, first to 3. TEAMS = blue vs red, first to 5. No respawns.', L, 544);
+  ctx.fillStyle='#4aa3ff';
+  ctx.fillText('LAN CO-OP: the campaign in one shared arena. 3 lives each, no mid-level respawns, and the', L, 566);
+  ctx.fillText('wave scales with the party. Die and you sit out the level — clear it and you are back.', L, 586);
   ctx.fillStyle='#8b95a5';
-  ctx.fillText('P pause  •  R restart level  •  ESC back to menu', L, 578);
+  ctx.fillText('P pause  •  R restart level  •  ESC back to menu', L, 612);
   if(served){
     ctx.fillStyle='#5ee27a';
-    ctx.fillText('LAN server is live at '+location.origin+' — send that to your friends.', L, 598);
+    ctx.fillText('LAN server is live at '+location.origin+' — send that to your friends.', L, 632);
   } else {
     ctx.fillStyle='#7f8896';
-    ctx.fillText('for LAN modes: run  node server.js  in this folder, then open http://localhost:8080', L, 598);
+    ctx.fillText('for LAN modes: run  node server.js  in this folder, then open http://localhost:8080', L, 632);
   }
   ctx.textAlign='center'; ctx.fillStyle='#5f6874';
-  ctx.fillText('BEST SCORE  '+G.best, W/2, 640);
+  ctx.fillText('BEST SCORE  '+G.best, W/2, 655);
 }
 function drawOver(){
   ctx.fillStyle='rgba(6,8,12,0.78)'; ctx.fillRect(0,0,W,H);
@@ -911,6 +943,7 @@ function frame(now){
     if(pressed('Digit3')||pressed('Numpad3')) startGame('vs');
     if(pressed('Digit4')||pressed('Numpad4')){ if(window.showNameEntry) showNameEntry('race'); }
     if(pressed('Digit5')||pressed('Numpad5')){ if(window.showNameEntry) showNameEntry('bracket'); }
+    if(pressed('Digit6')||pressed('Numpad6')){ if(window.showNameEntry) showNameEntry('coop'); }
     const p=pads()[0]; if(p && p.buttons[9] && p.buttons[9].pressed) startGame('1p');
   } else {
     const netMode = G.mode==='race'||G.mode==='pvp';

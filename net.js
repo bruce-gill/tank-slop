@@ -9,11 +9,15 @@
  *   RACE     — everyone runs their OWN campaign on identical seeded levels and
  *              watches the others live in a sidebar. No shared physics.
  *
- *   PVP      — everyone is in ONE arena. Formats: BRACKET (single-elimination
- *              1v1) and TEAMS (blue vs red). One client is the "arena host" and
- *              owns the simulation; everybody else relays their controls to it
- *              and replays its snapshots. The server owns tournament structure
- *              and every tally, so no client can talk itself into winning.
+ *   PVP      — everyone is in ONE arena. One client is the "arena host" and owns
+ *              the simulation; everybody else relays their controls to it and
+ *              replays its snapshots. The server owns structure and every tally,
+ *              so no client can talk itself into winning. Three formats ride on
+ *              it: BRACKET (single-elimination 1v1), TEAMS (blue vs red) and
+ *              COOP (the whole party against the campaign) — the shared arena is
+ *              indifferent to who is shooting whom, so co-op is a third format
+ *              rather than a second engine. Only two things vary: who gets
+ *              spawned, and what ends a round (see VERDICTS).
  */
 "use strict";
 
@@ -24,12 +28,20 @@ const SLOT_COLORS = ['#4aa3ff', '#ff6ec7', '#ffd166', '#5ee27a',
 const DUEL_COLORS = ['#4aa3ff', '#ff6ec7'];   // 1v1: the classic P1/P2 pair
 const TEAM_COLORS = ['#4aa3ff', '#ff5a5a'];   // team battle: blue vs red
 const TEAM_NAMES  = ['BLUE', 'RED'];
-const FORMATS = ['race', 'bracket', 'teams'];
+// Co-op shares the arena with the enemy ladder, and not one tank on that ladder
+// is blue — so the whole party is blue and "blue means friendly" needs no
+// explaining. Telling each other apart is the name label's job, and yours has a
+// chevron over it.
+const PARTY_COLORS = ['#4aa3ff', '#22d3ee', '#7d8bff', '#38bdf8',
+                      '#818cf8', '#06b6d4', '#60a5fa', '#5ee2e2'];
+const FORMATS = ['race', 'coop', 'bracket', 'teams'];
 const FORMAT_BLURB = {
   race:    'four separate campaigns, same seeded levels, furthest run wins',
+  coop:    'one arena, all twenty levels, together — three lives each',
   bracket: 'single-elimination 1v1 — every duel is first to 3 rounds',
   teams:   'blue vs red in one arena — last team standing takes the round'
 };
+const FORMAT_LABEL = { race: 'RACE', coop: 'CO-OP', bracket: 'BRACKET', teams: 'TEAMS' };
 
 const NET = {
   on: false, ws: null, id: 0, slot: -1, racer: false, hostId: 0,
@@ -170,6 +182,7 @@ function netMsg(m) {
     case 'round': pvpRound(m); break;
     case 'rres':  pvpRoundResult(m); break;
     case 'mres':  pvpMatchResult(m); break;
+    case 'lres':  coopLevelResult(m); break;
     case 'frag':  pvpFrag(m.v, m.k); break;
     case 'w':     pvpApplyWorld(m); break;
     case 'i':     pvpApplyInput(m); break;
@@ -264,6 +277,7 @@ const PVP = {
   kind: '', target: 3, arenaHost: 0, sim: false,
   match: null, bracket: null, champion: 0,
   ids: [], team: {}, myTank: null,
+  level: 0, partyScore: 0,                    // co-op: campaign progress
   live: false, time: 0, dur: 0, reported: false, pending: null,
   seq: 0, sendAcc: 0, mineCount: 0, inp: null,
   snapPrev: null, snapCur: null, tPrev: 0, tCur: 0,
@@ -276,14 +290,23 @@ window.PVP = PVP;
 function pvpReset() {
   PVP.kind = ''; PVP.sim = false; PVP.match = null; PVP.bracket = null; PVP.champion = 0;
   PVP.ids = []; PVP.team = {}; PVP.myTank = null;
+  PVP.level = 0; PVP.partyScore = 0;
   PVP.live = false; PVP.reported = false; PVP.pending = null; PVP.inp = null;
   PVP.snapPrev = PVP.snapCur = null; PVP.ghostBullets.clear();
   PVP.broke.length = 0; PVP.brokeAll.length = 0; PVP.mineCount = 0;
   PVP.feed.length = 0; PVP.banner = null;
 }
 function pvpSimulating() { return PVP.sim; }
+function pvpCoop() { return PVP.kind === 'coop'; }
 function pvpColor(side) { return (PVP.kind === 'teams' ? TEAM_COLORS : DUEL_COLORS)[side ? 1 : 0]; }
+function coopColor(id) {
+  const p = playerOf(id);
+  return PARTY_COLORS[(p && p.slot >= 0 ? p.slot : 0) % PARTY_COLORS.length];
+}
+/** the colour a given player's tank is wearing, whatever the format */
+function tankColor(id) { return pvpCoop() ? coopColor(id) : pvpColor(PVP.team[id] ? 1 : 0); }
 function pvpSideName(side) {
+  if (pvpCoop()) return 'THE PARTY';
   if (PVP.kind === 'teams') return TEAM_NAMES[side ? 1 : 0];
   const m = PVP.match;
   if (!m) return side ? 'RED' : 'BLUE';
@@ -300,11 +323,13 @@ function pvpState(m) {
   PVP.champion = (m.bracket && m.bracket.champion) || 0;
   PVP.match = m.match || null;
   if (PVP.match) { PVP.ids = PVP.match.ids.slice(); PVP.team = PVP.match.team; }
+  if (m.campaign) { PVP.level = m.campaign.level | 0; PVP.partyScore = m.campaign.score | 0; }
   NET.phase = 'pvp';
   if (G.scene !== 'play') { G.scene = 'pvpgap'; G.mode = '1p'; netFit(); }
 }
 
-/** a fresh round: everyone builds the identical maze from the seed */
+/** A fresh round — a duel round, or a co-op level. Everyone builds the identical
+ *  maze from the seed, and in co-op the identical wave along with it. */
 function pvpRound(m) {
   PVP.arenaHost = m.arenaHost; PVP.sim = (m.arenaHost === NET.id);
   PVP.target = m.target || PVP.target;
@@ -313,15 +338,21 @@ function pvpRound(m) {
   else PVP.match = { ids: PVP.ids, team: m.team, wins: m.wins, round: m.round, label: m.label || '' };
 
   PVP.live = true; PVP.reported = false; PVP.pending = null;
-  PVP.dur = m.dur || 75; PVP.time = PVP.dur;
+  PVP.dur = m.dur || 0; PVP.time = PVP.dur;          // co-op levels have no clock
   PVP.seq = 0; PVP.sendAcc = 0; PVP.mineCount = 0; PVP.inp = null;
   PVP.snapPrev = PVP.snapCur = null; PVP.ghostBullets.clear();
   PVP.broke.length = 0; PVP.brokeAll.length = 0; PVP.keyAcc = 0;
 
   G.mode = 'pvp'; G.scene = 'play'; netFit();
-  pvpBuildArena(m.seed >>> 0);
+  if (pvpCoop()) {
+    PVP.level = m.level | 0;
+    coopBuildArena(m.seed >>> 0);
+    pvpBanner('LEVEL ' + (PVP.level + 1), m.retry ? 'once more' : PVP.ids.length + ' tanks up', '#ffe9a8', 1.6);
+  } else {
+    pvpBuildArena(m.seed >>> 0);
+    pvpBanner('ROUND ' + m.round, PVP.match.label, '#ffe9a8', 1.6);
+  }
   G.freeze = m.lock || 1.3;
-  pvpBanner('ROUND ' + m.round, PVP.match.label, '#ffe9a8', 1.6);
 }
 
 function pvpBuildArena(seed) {
@@ -337,10 +368,50 @@ function pvpBuildArena(seed) {
     t.label = playerName(id);
     t.body = t.turret = side ? Math.PI : 0;
     t.spawnGuard = 1.4;
-    if (id === NET.id) { t.ctrl = CTRL1; t.pad = 0; PVP.myTank = t; }
+    if (id === NET.id) { t.ctrl = CTRL1; t.pad = 0; t.you = true; PVP.myTank = t; }
     else { t.net = { mx: 0, my: 0, a: t.turret, f: 0, mc: 0 }; t.mcSeen = 0; }
     tanks.push(t);
   });
+}
+
+/** Co-op: the party spawns together at the left opening and the campaign wave
+ *  goes in behind the maze, exactly as spawnLevel() would have placed it. The
+ *  wave is never transmitted — it falls out of (seed, level, party size), all
+ *  three of which the server put in the round message. */
+function coopBuildArena(seed) {
+  const n = PVP.ids.length;
+  const cells = resetArena(seed, clamp(0.25 + PVP.level * 0.045, 0.2, 1.0));
+  const spots = coopSpawns(cells, n);
+  PVP.myTank = null;
+  PVP.ids.forEach((id, i) => {
+    const t = makeTank('player1', spots[i].x, spots[i].y, true, null, null);
+    t.id = id; t.team = 0;
+    t.def = Object.assign({}, TYPES.player1, { color: coopColor(id) });
+    t.label = playerName(id);
+    t.body = t.turret = Math.atan2(H / 2 - t.y, W / 2 - t.x);   // face the arena
+    t.spawnGuard = 1.6;
+    if (id === NET.id) { t.ctrl = CTRL1; t.pad = 0; t.you = true; PVP.myTank = t; }
+    else { t.net = { mx: 0, my: 0, a: t.turret, f: 0, mc: 0 }; t.mcSeen = 0; }
+    tanks.push(t);
+  });
+  spawnWave(waveFor(PVP.level, n), cells, spots);
+}
+
+/** The nearest open cells to the left opening, one party member each. Pure
+ *  function of `cells`, so every machine lands on the same list. */
+function coopSpawns(cells, n) {
+  const a = cellAt(2, Math.floor(ROWS / 2));
+  const open = cells.map(c => cellAt(c.c, c.r))
+    .filter(p => !circleHitsWall(p.x, p.y, 17))
+    .sort((p, q) => Math.hypot(p.x - a.x, p.y - a.y) - Math.hypot(q.x - a.x, q.y - a.y));
+  const out = [];
+  for (const p of open) {
+    if (out.length >= n) break;
+    if (out.some(u => Math.hypot(u.x - p.x, u.y - p.y) < 58)) continue;
+    out.push(p);
+  }
+  while (out.length < n) out.push(a);
+  return out;
 }
 
 /** Team 0 starts near the left opening, team 1 near the right. The maze is
@@ -394,11 +465,8 @@ function pvpHostStep(dt) {
 }
 window.pvpHostStep = pvpHostStep;
 
-/** A round is over when a side is wiped out or the clock runs down. The half
- *  second of grace is what makes mutual destruction read as a draw instead of
- *  as a win for whoever's explosion resolved one frame earlier. */
-function pvpJudgeRound(dt) {
-  if (PVP.reported) return;
+/** Versus: over when a side is wiped out or the clock runs down. */
+function versusVerdict() {
   const alive = [0, 0];
   for (const t of tanks) if (t.alive) alive[t.team]++;
   let win = null, reason = '';
@@ -406,12 +474,33 @@ function pvpJudgeRound(dt) {
   else if (!alive[0]) win = 1;
   else if (!alive[1]) win = 0;
   else if (PVP.time <= 0) { win = alive[0] === alive[1] ? -1 : (alive[0] > alive[1] ? 0 : 1); reason = 'time'; }
-  if (win === null) { PVP.pending = null; return; }
+  return win === null ? null : { t: 'rend', win, reason };
+}
+/** Co-op: over when the wave is dead or the party is. Enemies are checked first
+ *  so that shooting the last tank and going up with it still counts as a clear. */
+function coopVerdict() {
+  let party = 0, enemies = 0;
+  for (const t of tanks) { if (!t.alive) continue; if (t.isPlayer) party++; else enemies++; }
+  if (!enemies) return { t: 'lend', cleared: 1, reason: '' };
+  if (!party) return { t: 'lend', cleared: 0, reason: 'party wiped' };
+  return null;
+}
+const VERDICTS = { bracket: versusVerdict, teams: versusVerdict, coop: coopVerdict };
+
+/** The arena host, and only the arena host, decides a round is over — then says
+ *  so once and lets the server work out what it was worth. The half second of
+ *  grace is what makes mutual destruction read as a draw instead of as a win for
+ *  whoever's explosion resolved one frame earlier; the verdict is recomputed
+ *  right up to the moment it is sent, so a late death still lands. */
+function pvpJudgeRound(dt) {
+  if (PVP.reported) return;
+  const verdict = (VERDICTS[PVP.kind] || versusVerdict)();
+  if (!verdict) { PVP.pending = null; return; }
   if (!PVP.pending) { PVP.pending = { t: 0.55 }; return; }
   PVP.pending.t -= dt;
   if (PVP.pending.t <= 0) {
     PVP.reported = true; PVP.live = false;
-    netSend({ t: 'rend', win, reason });
+    netSend(verdict);
   }
 }
 
@@ -429,11 +518,15 @@ function pvpSendWorld() {
   netSend(msg);
 }
 
-/** killTank() hands PVP the death. Only the arena host may score it. */
+/** killTank() hands PVP every death in the arena. Only the arena host may report
+ *  one, and it reports nothing but the fact: the server owns what it was worth.
+ *  `k` is 0 when nobody scoreable did it — an enemy tank, or your own mine. */
 function pvpOnKill(t, killer) {
   if (t === PVP.myTank) SFX.dead();
   if (!PVP.sim || PVP.reported) return;
-  netSend({ t: 'frag', v: t.id, k: (killer && killer.id) ? killer.id : t.id });
+  const by = (killer && killer.id) || 0;
+  if (t.isPlayer) netSend({ t: 'frag', v: t.id, k: by });
+  else netSend({ t: 'ekill', k: by, p: t.def.pts || 100 });
 }
 window.pvpOnKill = pvpOnKill;
 
@@ -533,8 +626,15 @@ function pvpGhostBullets(cur, prev, a) {
 
 // ------------------------------------------------------------------ pvp results
 function pvpFrag(victim, killer) {
-  PVP.feed.push({ v: playerName(victim), k: killer === victim ? null : playerName(killer),
-                  vt: PVP.team[victim] ? 1 : 0, kt: PVP.team[killer] ? 1 : 0, t: 4.5 });
+  const self = !killer || killer === victim;
+  PVP.feed.push({
+    v: playerName(victim), vc: tankColor(victim),
+    k: self ? null : playerName(killer), kc: self ? null : tankColor(killer),
+    // in co-op the only way to appear on the left of this line is friendly fire
+    sep: pvpCoop() ? '  team-slopped  ' : '  ⌁  ',
+    solo: self ? (pvpCoop() ? ' went down' : ' slopped themselves') : '',
+    t: 4.5
+  });
   if (PVP.feed.length > 6) PVP.feed.shift();
 }
 function pvpRoundResult(m) {
@@ -550,6 +650,23 @@ function pvpRoundResult(m) {
     pvpBanner('DRAW', m.reason || 'nobody left standing', '#8b95a5', 3.0);
   }
 }
+/** co-op: the server has ruled on a level. Nobody leaves the arena — you watch
+ *  the aftermath, then the next maze is built under you. */
+function coopLevelResult(m) {
+  PVP.live = false; PVP.reported = true;
+  PVP.partyScore = m.score | 0;
+  PVP.level = m.level | 0;
+  if (m.cleared) {
+    pvpBanner('LEVEL CLEARED',
+      m.done ? 'that was the last one' : 'up next: level ' + (PVP.level + 1), '#5ee27a', 3.0);
+    SFX.clear();
+  } else {
+    pvpBanner('PARTY WIPED', m.reason === 'stalled' ? 'arena stalled — replaying'
+      : 'level ' + (PVP.level + 1) + ', again', '#ff6b6b', 3.0);
+    SFX.dead();
+  }
+}
+
 function pvpMatchResult(m) {
   const names = (m.names && m.names.w || []).join(' + ');
   const iWon = m.winners.includes(NET.id);
@@ -576,6 +693,11 @@ function hideNameEntry() { const el = nameEl(); if (el) { el.style.display = 'no
 
 function netKeys(pressed, keys) {
   if (G.scene === 'nameentry') {
+    // Drain the confirm keys. The name box is a DOM input that swallows its own
+    // Enter, but if it ever loses focus the press lands on the window instead and
+    // sits in the queue — and the very next scene is the lobby, where Enter
+    // starts the game for the whole room.
+    pressed('Enter'); pressed('NumpadEnter'); pressed('Space');
     if (pressed('Escape')) { hideNameEntry(); G.scene = 'menu'; VWset(W); }
     return true;
   }
@@ -792,9 +914,18 @@ window.netSidebar = netSidebar;
 
 // ------------------------------------------------------------------ pvp hud
 function pvpHud() {
-  const m = PVP.match;
   ctx.save();
   ctx.textBaseline = 'middle';
+  if (pvpCoop()) coopBar(); else versusBar();
+  pvpDrawFeed();
+  pvpDrawMines();
+  ctx.restore();
+  pvpChrome();
+}
+window.pvpHud = pvpHud;
+
+function versusBar() {
+  const m = PVP.match;
   ctx.fillStyle = 'rgba(8,10,14,0.82)'; ctx.fillRect(0, 0, W, 42);
 
   if (m) {
@@ -821,11 +952,55 @@ function pvpHud() {
     ctx.fillStyle = '#20242e'; ctx.fillRect(0, 42, W, 3);
     ctx.fillStyle = PVP.time < 15 ? '#ff6b6b' : '#5f6874'; ctx.fillRect(0, 42, W * frac, 3);
   }
+}
 
-  pvpDrawFeed();
-  pvpDrawMines();
-  ctx.restore();
+/** Co-op has no score line and no clock — what you need to know is how much wave
+ *  is left, how far through the campaign you are, and who is still standing. */
+function coopBar() {
+  const left = tanks.reduce((n, t) => n + (!t.isPlayer && t.alive ? 1 : 0), 0);
+  ctx.fillStyle = 'rgba(8,10,14,0.82)'; ctx.fillRect(0, 0, W, 42);
+  ctx.font = 'bold 17px ui-monospace,monospace'; ctx.textAlign = 'left';
+  ctx.fillStyle = '#e8ecf1';
+  ctx.fillText('LEVEL ' + (PVP.level + 1) + '/' + NET.totalLevels, 16, 20);
+  ctx.fillStyle = left ? '#ffd166' : '#5ee27a';
+  ctx.fillText('ENEMIES ' + left, 196, 20);
+  ctx.textAlign = 'center'; ctx.font = 'bold 11px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
+  ctx.fillText('CO-OP CAMPAIGN  ·  CLEAR EVERY TANK  ·  FRIENDLY FIRE IS ON', W / 2, 20);
+  ctx.textAlign = 'right'; ctx.font = 'bold 15px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
+  ctx.fillText('PARTY ' + PVP.partyScore, W - 16, 20);
+  ctx.fillStyle = '#20242e'; ctx.fillRect(0, 42, W, 3);
+  ctx.fillStyle = '#5ee27a';
+  ctx.fillRect(0, 42, W * clamp(PVP.level / NET.totalLevels, 0, 1), 3);
+  coopPartyStrip();
+}
 
+/** one chip per party member: colour, name, lives left, dimmed while down */
+function coopPartyStrip() {
+  const ids = PVP.ids;
+  if (!ids.length) return;
+  const x0 = 200, cw = Math.min(148, (W - x0 - 16) / ids.length);
+  ids.forEach((id, i) => {
+    const t = tanks.find(k => k.id === id), p = playerOf(id);
+    const down = !t || !t.alive, lives = p ? p.lives : 0;
+    const x = x0 + i * cw;
+    ctx.globalAlpha = down ? 0.42 : 1;
+    ctx.fillStyle = 'rgba(6,8,12,0.72)';
+    ctx.beginPath(); ctx.roundRect(x, H - 34, cw - 6, 24, 6); ctx.fill();
+    ctx.fillStyle = coopColor(id);
+    ctx.beginPath(); ctx.arc(x + 13, H - 22, 5, 0, TAU); ctx.fill();
+    ctx.font = 'bold 11px ui-monospace,monospace'; ctx.textAlign = 'left';
+    ctx.fillStyle = id === NET.id ? '#ffd166' : '#c3cad4';
+    ctx.fillText((p ? p.name : '?').slice(0, 7), x + 24, H - 22);
+    for (let k = 0; k < 3; k++) {
+      ctx.fillStyle = k < lives ? '#ff6b6b' : '#3a4150';
+      ctx.beginPath(); ctx.arc(x + cw - 38 + k * 11, H - 22, 3.5, 0, TAU); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  });
+}
+
+/** banner, countdown and spectator note — the same on every format */
+function pvpChrome() {
   if (PVP.banner) {
     // a centred plate, not a full-width band: the spawn corners are exactly
     // where the band used to fall, and you need to see who you are shooting at
@@ -851,27 +1026,28 @@ function pvpHud() {
   }
   if (!PVP.myTank) {
     ctx.save(); ctx.textAlign = 'center'; ctx.font = 'bold 13px ui-monospace,monospace';
-    ctx.fillStyle = '#ff9c3d'; ctx.fillText('WATCHING — YOU ARE NOT IN THIS MATCH', W / 2, H - 18);
+    ctx.fillStyle = '#ff9c3d';
+    ctx.fillText(pvpCoop() ? 'WATCHING — YOU ARE OUT OF LIVES'
+                           : 'WATCHING — YOU ARE NOT IN THIS MATCH', W / 2, H - 46);
     ctx.restore();
   }
 }
-window.pvpHud = pvpHud;
 
 function pvpDrawFeed() {
   ctx.textAlign = 'right'; ctx.font = 'bold 12px ui-monospace,monospace';
   let y = 62;
   for (const f of PVP.feed) {
     ctx.globalAlpha = Math.min(1, f.t / 0.8);
-    const txt = f.k ? f.k + '  ⌁  ' + f.v : f.v + '  slopped themselves';
+    const txt = f.k ? f.k + f.sep + f.v : f.v + f.solo;
     const w = ctx.measureText(txt).width + 16;
     ctx.fillStyle = 'rgba(6,8,12,0.7)'; ctx.fillRect(W - 12 - w, y - 10, w, 20);
     if (f.k) {
-      ctx.fillStyle = pvpColor(f.kt);
-      ctx.fillText(f.k, W - 20 - ctx.measureText('  ⌁  ' + f.v).width, y);
-      ctx.fillStyle = '#8b95a5'; ctx.fillText('  ⌁  ', W - 20 - ctx.measureText(f.v).width, y);
-      ctx.fillStyle = pvpColor(f.vt); ctx.fillText(f.v, W - 20, y);
+      ctx.fillStyle = f.kc;
+      ctx.fillText(f.k, W - 20 - ctx.measureText(f.sep + f.v).width, y);
+      ctx.fillStyle = '#8b95a5'; ctx.fillText(f.sep, W - 20 - ctx.measureText(f.v).width, y);
+      ctx.fillStyle = f.vc; ctx.fillText(f.v, W - 20, y);
     } else {
-      ctx.fillStyle = pvpColor(f.vt); ctx.fillText(txt, W - 20, y);
+      ctx.fillStyle = f.vc; ctx.fillText(txt, W - 20, y);
     }
     ctx.globalAlpha = 1;
     y += 22;
@@ -882,11 +1058,11 @@ function pvpDrawMines() {
   if (!t) return;
   ctx.textAlign = 'left'; ctx.font = 'bold 12px ui-monospace,monospace';
   ctx.fillStyle = t.alive ? '#8b95a5' : '#ff6b6b';
-  ctx.fillText(t.alive ? 'MINES' : 'DESTROYED', 16, H - 20);
+  ctx.fillText(t.alive ? 'MINES' : (pvpCoop() ? 'DOWN TILL NEXT LEVEL' : 'DESTROYED'), 16, H - 22);
   if (!t.alive) return;
   for (let i = 0; i < t.def.mines; i++) {
     ctx.fillStyle = i < t.mines ? '#ff4d4d' : '#3a4150';
-    ctx.beginPath(); ctx.arc(78 + i * 16, H - 20, 5, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(78 + i * 16, H - 22, 5, 0, TAU); ctx.fill();
   }
 }
 
@@ -954,14 +1130,18 @@ function netRender() {
 }
 window.netRender = netRender;
 
+const INTENT_SPLASH = {
+  race:    { title: 'LAN RACE',   color: '#ffd166', sub: 'four separate runs · same levels · watch each other suffer' },
+  coop:    { title: 'LAN CO-OP',  color: '#4aa3ff', sub: 'one arena · all twenty levels · three lives each' },
+  bracket: { title: 'LAN PVP',    color: '#ff6ec7', sub: 'one arena · bracket duels or team battle · no respawns' }
+};
 function drawNameEntry() {
-  const pvpish = NET.intent !== 'race';
+  const s = INTENT_SPLASH[NET.intent] || INTENT_SPLASH.race;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 54px ui-monospace,monospace'; ctx.fillStyle = pvpish ? '#ff6ec7' : '#ffd166';
-  ctx.fillText(pvpish ? 'LAN PVP' : 'LAN RACE', W / 2, 190);
+  ctx.font = 'bold 54px ui-monospace,monospace'; ctx.fillStyle = s.color;
+  ctx.fillText(s.title, W / 2, 190);
   ctx.font = '15px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
-  ctx.fillText(pvpish ? 'one arena · bracket duels or team battle · no respawns'
-                      : 'four separate runs · same levels · watch each other suffer', W / 2, 232);
+  ctx.fillText(s.sub, W / 2, 232);
   ctx.font = 'bold 18px ui-monospace,monospace'; ctx.fillStyle = '#c3cad4';
   ctx.fillText('type your name, then ENTER', W / 2, 300);
   ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
@@ -977,8 +1157,7 @@ function drawNameEntry() {
 
 function formatChips(cx, y) {
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  const labels = { race: 'RACE', bracket: 'BRACKET', teams: 'TEAMS' };
-  const cw = 168, gap = 12, total = FORMATS.length * cw + (FORMATS.length - 1) * gap;
+  const cw = 152, gap = 12, total = FORMATS.length * cw + (FORMATS.length - 1) * gap;
   let x = cx - total / 2;
   for (const f of FORMATS) {
     const on = NET.format === f;
@@ -987,7 +1166,7 @@ function formatChips(cx, y) {
     ctx.strokeStyle = on ? '#ffd166' : '#2a303c'; ctx.lineWidth = on ? 2.5 : 1.5; ctx.stroke();
     ctx.font = 'bold 16px ui-monospace,monospace';
     ctx.fillStyle = on ? '#ffd166' : '#5f6874';
-    ctx.fillText(labels[f], x + cw / 2, y + 20);
+    ctx.fillText(FORMAT_LABEL[f], x + cw / 2, y + 20);
     x += cw + gap;
   }
   ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
@@ -1042,13 +1221,14 @@ function drawLobby() {
   }
 
   const allReady = ps.length > 0 && ps.every(p => p.ready);
-  const enough = NET.format === 'race' ? ps.length >= 1 : ps.length >= 2;
+  // only the versus formats actually need an opponent
+  const enough = (NET.format === 'bracket' || NET.format === 'teams') ? ps.length >= 2 : ps.length >= 1;
   ctx.font = 'bold 19px ui-monospace,monospace';
   ctx.fillStyle = NET.ready ? '#5ee27a' : '#ffd166';
   ctx.fillText(NET.racer ? (NET.ready ? 'SPACE  un-ready' : 'SPACE  ready up') : 'you are a spectator — sit tight', CW / 2, 596);
   if (isHost() && NET.racer) {
     ctx.fillStyle = !enough ? '#ff6b6b' : (allReady ? '#5ee27a' : '#7f8896');
-    ctx.fillText(!enough ? 'need at least 2 players for ' + NET.format.toUpperCase()
+    ctx.fillText(!enough ? 'need at least 2 players for ' + FORMAT_LABEL[NET.format]
       : (allReady ? 'ENTER  START' : 'ENTER  start anyway (' + ps.filter(p => p.ready).length + '/' + ps.length + ' ready)'), CW / 2, 626);
   } else if (NET.racer) {
     ctx.fillStyle = '#7f8896'; ctx.fillText('waiting for the host to start', CW / 2, 626);
@@ -1074,11 +1254,12 @@ function drawListLobby(CW, ps) {
   }
   ctx.textAlign = 'center'; ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
   const foot = 262 + rows * (h + 10) + 10;
-  if (NET.format === 'bracket') {
-    ctx.fillText('the draw is shuffled when the host starts — byes go to whoever gets lucky', CW / 2, foot);
-  } else {
-    ctx.fillText('same 20 levels for everyone · 3 lives · furthest level wins, score breaks ties', CW / 2, foot);
-  }
+  const notes = {
+    bracket: 'the draw is shuffled when the host starts — byes go to whoever gets lucky',
+    coop: 'one shared arena · the wave grows with the party · no respawns until the level ends',
+    race: 'same 20 levels for everyone · 3 lives · furthest level wins, score breaks ties'
+  };
+  ctx.fillText(notes[NET.format] || notes.race, CW / 2, foot);
 }
 
 function drawTeamLobby(CW, ps) {
@@ -1146,12 +1327,14 @@ function drawBracket(x, y, w, h) {
   }
 }
 
-/** between matches: the bracket, or the team sheet */
+const GAP_TITLE = { teams: 'TEAM BATTLE', coop: 'CO-OP CAMPAIGN', bracket: 'THE BRACKET' };
+
+/** between matches: the bracket, the team sheet, or the party sheet */
 function drawPvpGap() {
   const CW = cv.width;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.font = 'bold 38px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
-  ctx.fillText(PVP.kind === 'teams' ? 'TEAM BATTLE' : 'THE BRACKET', CW / 2, 54);
+  ctx.fillText(GAP_TITLE[PVP.kind] || GAP_TITLE.bracket, CW / 2, 54);
 
   if (PVP.banner) {
     const b = PVP.banner;
@@ -1160,10 +1343,11 @@ function drawPvpGap() {
     if (b.sub) { ctx.font = '14px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5'; ctx.fillText(b.sub, CW / 2, 126); }
   } else {
     ctx.font = '14px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
-    ctx.fillText('next match starting…', CW / 2, 104);
+    ctx.fillText(pvpCoop() ? 'building level ' + (PVP.level + 1) + '…' : 'next match starting…', CW / 2, 104);
   }
 
-  if (PVP.kind === 'bracket') drawBracket(70, 190, CW - 140, 380);
+  if (pvpCoop()) drawCoopSheet(CW);
+  else if (PVP.kind === 'bracket') drawBracket(70, 190, CW - 140, 380);
   else {
     for (let s = 0; s < 2; s++) {
       const x = CW / 2 - 420 + s * 440;
@@ -1178,9 +1362,25 @@ function drawPvpGap() {
   drawToasts(20, 60, 300);
 }
 
+/** the party, in two columns: lives left and what each of you has actually shot */
+function drawCoopSheet(CW) {
+  const ps = allRacers();
+  ctx.textAlign = 'center'; ctx.font = 'bold 20px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
+  ctx.fillText('LEVEL ' + (PVP.level + 1) + ' OF ' + NET.totalLevels
+    + '   ·   PARTY SCORE ' + PVP.partyScore, CW / 2, 186);
+  const bw = 400, gap = 40, x0 = CW / 2 - bw - gap / 2;
+  ps.forEach((p, i) => {
+    const x = x0 + (i % 2) * (bw + gap), y = 226 + Math.floor(i / 2) * 52;
+    const tag = p.lives > 0 ? p.lives + (p.lives === 1 ? ' life' : ' lives') : 'OUT';
+    playerChip(x, y, bw, 44, p, PARTY_COLORS[p.slot % PARTY_COLORS.length],
+      tag + '  ·  ' + p.frags + ' kills');
+  });
+}
+
 function drawResults() {
   if (NET.resultKind === 'bracket') return drawBracketResults();
   if (NET.resultKind === 'teams') return drawTeamResults();
+  if (NET.resultKind === 'coop') return drawCoopResults();
   const CW = cv.width;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.font = 'bold 54px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
@@ -1232,6 +1432,43 @@ function drawBracketResults() {
     y += 28;
   });
   resultsFooter(CW, y + 16);
+}
+
+function drawCoopResults() {
+  const CW = cv.width, r = NET.result || {};
+  const cleared = !!r.cleared, level = r.level | 0;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 46px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
+  ctx.fillText('CO-OP CAMPAIGN', CW / 2, 62);
+  ctx.font = 'bold 62px ui-monospace,monospace'; ctx.fillStyle = cleared ? '#5ee27a' : '#ff6b6b';
+  ctx.fillText(cleared ? 'ALL ' + NET.totalLevels + ' CLEARED' : 'SLOPPED', CW / 2, 124);
+  ctx.font = 'bold 22px ui-monospace,monospace'; ctx.fillStyle = '#c3cad4';
+  ctx.fillText(cleared ? 'the party score was ' + (r.partyScore | 0)
+    : 'the party got to level ' + (level + 1) + '   ·   ' + (r.partyScore | 0) + ' pts', CW / 2, 176);
+
+  const bw = 720, bx = (CW - bw) / 2;
+  let y = 232;
+  ctx.textAlign = 'left'; ctx.font = 'bold 13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
+  ctx.fillText('KILLS', bx + bw - 300, y); ctx.fillText('DEATHS', bx + bw - 200, y);
+  ctx.fillText('TEAMKILLS', bx + bw - 100, y);
+  y += 22;
+  NET.standings.forEach((s, i) => {
+    ctx.fillStyle = 'rgba(255,255,255,0.04)';
+    ctx.beginPath(); ctx.roundRect(bx, y - 15, bw, 34, 8); ctx.fill();
+    ctx.strokeStyle = i === 0 ? '#ffd166' : '#2a303c'; ctx.lineWidth = i === 0 ? 2 : 1;
+    ctx.stroke();
+    ctx.font = 'bold 15px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
+    ctx.fillText('#' + s.place, bx + 14, y);
+    ctx.fillStyle = s.id === NET.id ? '#ffd166' : '#e8ecf1';
+    ctx.fillText(s.name.slice(0, 12) + (s.id === NET.id ? '  (you)' : ''), bx + 66, y);
+    ctx.fillStyle = '#c3cad4';
+    ctx.fillText(String(s.frags), bx + bw - 300, y);
+    ctx.fillText(String(s.deaths), bx + bw - 200, y);
+    ctx.fillStyle = s.tk ? '#ff6b6b' : '#3a4150';
+    ctx.fillText(String(s.tk || 0), bx + bw - 100, y);
+    y += 40;
+  });
+  resultsFooter(CW, Math.min(y + 24, H - 60));
 }
 
 function drawTeamResults() {

@@ -1,41 +1,70 @@
 /*
- * TANK SLOP — LAN race client.
+ * TANK SLOP — LAN client.
  * Loaded AFTER the game script, so it can see its top-level bindings
- * (G, tanks, bullets, mines, grid, W, H, CELL, COLS, ROWS, TYPES, spawnLevel, VWset...).
+ * (G, tanks, bullets, mines, grid, W, H, CELL, COLS, ROWS, TYPES, resetArena,
+ *  moveTank, actTank, readLocalInput, VWset...).
  *
- * Race format: everyone runs their OWN campaign in parallel on identical
- * seeded levels. You watch the others live in the sidebar. Last tank
- * standing / furthest level wins.
+ * Two families of network play share this file and the server:
+ *
+ *   RACE     — everyone runs their OWN campaign on identical seeded levels and
+ *              watches the others live in a sidebar. No shared physics.
+ *
+ *   PVP      — everyone is in ONE arena. Formats: BRACKET (single-elimination
+ *              1v1) and TEAMS (blue vs red). One client is the "arena host" and
+ *              owns the simulation; everybody else relays their controls to it
+ *              and replays its snapshots. The server owns tournament structure
+ *              and every tally, so no client can talk itself into winning.
  */
 "use strict";
 
 const PANEL = 320;
 const TYPE_KEYS = Object.keys(TYPES);
-const SLOT_COLORS = ['#4aa3ff', '#ff6ec7', '#ffd166', '#5ee27a'];
+const SLOT_COLORS = ['#4aa3ff', '#ff6ec7', '#ffd166', '#5ee27a',
+                     '#8f5ad6', '#2fb8a8', '#ff9c3d', '#e0559b'];
+const DUEL_COLORS = ['#4aa3ff', '#ff6ec7'];   // 1v1: the classic P1/P2 pair
+const TEAM_COLORS = ['#4aa3ff', '#ff5a5a'];   // team battle: blue vs red
+const TEAM_NAMES  = ['BLUE', 'RED'];
+const FORMATS = ['race', 'bracket', 'teams'];
+const FORMAT_BLURB = {
+  race:    'four separate campaigns, same seeded levels, furthest run wins',
+  bracket: 'single-elimination 1v1 — every duel is first to 3 rounds',
+  teams:   'blue vs red in one arena — last team standing takes the round'
+};
 
 const NET = {
   on: false, ws: null, id: 0, slot: -1, racer: false, hostId: 0,
-  name: '', phase: 'lobby', players: [], peers: new Map(),
-  status: '', err: '', standings: [], totalLevels: 20,
+  name: '', phase: 'lobby', format: 'race', intent: 'race',
+  players: [], peers: new Map(),
+  status: '', err: '', standings: [], resultKind: 'race', totalLevels: 20,
   focus: null, ready: false, sendAcc: 0, broke: [], toasts: [], gridSent: -1
 };
 window.NET = NET;
 
 // ------------------------------------------------------------------ plumbing
 function netServed() { return location.protocol === 'http:' || location.protocol === 'https:'; }
-function netOwnsScene(s) { return s === 'nameentry' || s === 'lobby' || s === 'spectate' || s === 'results'; }
+function netOwnsScene(s) {
+  return s === 'nameentry' || s === 'lobby' || s === 'spectate' || s === 'results' || s === 'pvpgap';
+}
 window.netOwnsScene = netOwnsScene;
 
 function netSend(o) { if (NET.ws && NET.ws.readyState === 1) NET.ws.send(JSON.stringify(o)); }
+
+/** The race needs a sidebar; everything else wants the bare arena. */
+function netFit() {
+  const wide = G.scene === 'spectate' || (G.scene === 'play' && G.mode === 'race');
+  VWset(wide ? W + PANEL : W);
+}
 
 function peerOf(id) {
   if (!NET.peers.has(id)) NET.peers.set(id, { id, grid: null, snap: null, seen: 0 });
   return NET.peers.get(id);
 }
 function playerOf(id) { return NET.players.find(p => p.id === id) || null; }
+function playerName(id) { const p = playerOf(id); return p ? p.name : '???'; }
 function me() { return playerOf(NET.id); }
 function otherRacers() { return NET.players.filter(p => p.racer && p.id !== NET.id); }
 function allRacers() { return NET.players.filter(p => p.racer); }
+function isHost() { return NET.id === NET.hostId; }
 function ranked() {
   return allRacers().slice().sort((a, b) =>
     (b.done - a.done) || (b.level - a.level) || (b.score - a.score));
@@ -48,17 +77,19 @@ function toast(msg, color) {
 function netConnect(name) {
   NET.name = (name || '').trim().slice(0, 12) || ('tank' + (1 + Math.floor(Math.random() * 99)));
   NET.err = '';
-  if (!netServed()) { NET.err = 'open the game from the race server (http://host:8080), not the local file'; return; }
+  if (!netServed()) { NET.err = 'open the game from the LAN server (http://host:8080), not the local file'; return; }
   NET.status = 'connecting to ' + location.host + '…';
   let ws;
   try { ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host); }
   catch (e) { NET.err = 'bad server address'; return; }
   NET.ws = ws;
   ws.onopen = () => { NET.on = true; NET.status = ''; netSend({ t: 'hello', name: NET.name }); };
-  ws.onerror = () => { NET.err = 'could not reach the race server'; NET.status = ''; };
+  ws.onerror = () => { NET.err = 'could not reach the LAN server'; NET.status = ''; };
   ws.onclose = () => {
     NET.on = false; NET.ws = null; NET.peers.clear(); NET.players = [];
-    if (netOwnsScene(G.scene) || G.mode === 'race') { NET.status = 'lost the server'; G.scene = 'menu'; VWset(W); }
+    if (netOwnsScene(G.scene) || G.mode === 'race' || G.mode === 'pvp') {
+      NET.status = 'lost the server'; G.scene = 'menu'; G.mode = '1p'; VWset(W);
+    }
   };
   ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch (_) { return; } netMsg(m); };
 }
@@ -68,28 +99,36 @@ function netMsg(m) {
   switch (m.t) {
     case 'welcome':
       NET.id = m.id; NET.slot = m.slot; NET.racer = !!m.racer;
-      NET.hostId = m.hostId; NET.phase = m.phase; NET.players = m.players || [];
-      NET.standings = m.standings || []; NET.totalLevels = m.totalLevels || 20;
-      VWset(W + PANEL);
-      G.scene = (m.phase === 'racing' && !NET.racer) ? 'spectate'
-              : (m.phase === 'results' ? 'results' : (m.phase === 'racing' ? 'spectate' : 'lobby'));
+      NET.hostId = m.hostId; NET.phase = m.phase; NET.format = m.format || 'race';
+      NET.players = m.players || []; NET.standings = m.standings || [];
+      NET.resultKind = m.resultKind || 'race'; NET.totalLevels = m.totalLevels || 20;
+      if (m.results) NET.result = m.results;
+      G.scene = m.phase === 'results' ? 'results'
+              : (m.phase === 'racing' ? 'spectate' : (m.phase === 'pvp' ? 'pvpgap' : 'lobby'));
+      netFit();
+      // the menu key you pressed picks the format, if you are the one in charge
+      if (m.phase === 'lobby' && isHost() && NET.intent !== NET.format) netSend({ t: 'format', v: NET.intent });
       if (m.phase === 'racing' && NET.racer) toast('race already running — you are in next round', '#ff9c3d');
+      if (m.phase === 'pvp') toast('a tournament is already running — you are in next', '#ff9c3d');
       break;
     case 'roster': {
       NET.players = m.players || NET.players;
-      NET.hostId = m.hostId; NET.phase = m.phase; NET.totalLevels = m.totalLevels || NET.totalLevels;
+      NET.hostId = m.hostId; NET.phase = m.phase; NET.format = m.format || NET.format;
+      NET.totalLevels = m.totalLevels || NET.totalLevels;
       const mine = me(); if (mine) { NET.racer = mine.racer; NET.slot = mine.slot; }
       break;
     }
+    case 'note': toast(m.msg, m.color); break;
     case 'lobby':
       NET.phase = 'lobby'; NET.ready = false; NET.peers.clear();
-      G.scene = 'lobby'; VWset(W + PANEL);
+      pvpReset();
+      G.scene = 'lobby'; G.mode = '1p'; netFit();
       break;
     case 'start':
       NET.phase = 'racing'; NET.totalLevels = m.totalLevels || 20; NET.peers.clear(); NET.ready = false;
       NET.toasts.length = 0;
       if (NET.racer) netStartRace(m.seed);
-      else { G.scene = 'spectate'; VWset(W + PANEL); }
+      else { G.scene = 'spectate'; netFit(); }
       break;
     case 'grid': {
       const p = peerOf(m.id); p.grid = m.g; p.level = m.level; p.seen = performance.now();
@@ -116,13 +155,24 @@ function netMsg(m) {
       break;
     }
     case 'results':
-      NET.phase = 'results'; NET.standings = m.standings || [];
-      G.scene = 'results';
+      NET.phase = 'results'; NET.standings = m.standings || []; NET.resultKind = m.kind || 'race';
+      NET.result = m;
+      pvpReset();
+      G.scene = 'results'; G.mode = '1p'; netFit();
       break;
     case 'bye':
       NET.peers.delete(m.id);
       if (NET.focus === m.id) NET.focus = null;
       break;
+
+    // ---- pvp
+    case 'pvp':   pvpState(m); break;
+    case 'round': pvpRound(m); break;
+    case 'rres':  pvpRoundResult(m); break;
+    case 'mres':  pvpMatchResult(m); break;
+    case 'frag':  pvpFrag(m.v, m.k); break;
+    case 'w':     pvpApplyWorld(m); break;
+    case 'i':     pvpApplyInput(m); break;
   }
 }
 
@@ -132,7 +182,7 @@ function netStartRace(seed) {
   G.level = 0; G.lives = 3; G.score = 0; G.vsScore = [0, 0];
   G.levelClear = 0; G.roundEnd = 0;
   NET.gridSent = -1; NET.broke.length = 0; NET.focus = null;
-  G.scene = 'play'; VWset(W + PANEL);
+  G.scene = 'play'; netFit();
   spawnLevel();
   flash('GO');
 }
@@ -152,7 +202,10 @@ window.netOnLevel = netOnLevel;
 
 /** called from breakCell() so watchers see walls disappear */
 function netBroke(c, r) {
-  if (NET.on && G.mode === 'race') NET.broke.push(r * COLS + c);
+  if (!NET.on) return;
+  const i = r * COLS + c;
+  if (G.mode === 'race') NET.broke.push(i);
+  else if (G.mode === 'pvp' && PVP.sim) { PVP.broke.push(i); PVP.brokeAll.push(i); }
 }
 window.netBroke = netBroke;
 
@@ -175,20 +228,25 @@ function netSnapshot() {
 
 function netOut() {
   netSend({ t: 'out', level: G.level, score: G.score });
-  G.scene = 'spectate';
+  G.scene = 'spectate'; netFit();
   toast('you are out at level ' + (G.level + 1) + ' — watching the rest', '#ff6b6b');
 }
 window.netOut = netOut;
 
 function netDone() {
   netSend({ t: 'done', level: G.level, score: G.score });
-  G.scene = 'spectate';
+  G.scene = 'spectate'; netFit();
   toast('YOU CLEARED ALL ' + NET.totalLevels + ' LEVELS', '#5ee27a');
 }
 window.netDone = netDone;
 
 function netTick(dt) {
+  // the name box is a real DOM input floating over the canvas — it must never
+  // outlive its scene, whichever way we left it
+  if (G.scene !== 'nameentry') hideNameEntry();
   for (let i = NET.toasts.length - 1; i >= 0; i--) { NET.toasts[i].t -= dt; if (NET.toasts[i].t <= 0) NET.toasts.splice(i, 1); }
+  for (let i = PVP.feed.length - 1; i >= 0; i--) { PVP.feed[i].t -= dt; if (PVP.feed[i].t <= 0) PVP.feed.splice(i, 1); }
+  if (PVP.banner) { PVP.banner.t -= dt; if (PVP.banner.t <= 0) PVP.banner = null; }
   if (!NET.on) return;
   if (G.scene === 'play' && G.mode === 'race') {
     NET.sendAcc += dt;
@@ -201,9 +259,312 @@ function netTick(dt) {
 }
 window.netTick = netTick;
 
+// ================================================================== PVP
+const PVP = {
+  kind: '', target: 3, arenaHost: 0, sim: false,
+  match: null, bracket: null, champion: 0,
+  ids: [], team: {}, myTank: null,
+  live: false, time: 0, dur: 0, reported: false, pending: null,
+  seq: 0, sendAcc: 0, mineCount: 0, inp: null,
+  snapPrev: null, snapCur: null, tPrev: 0, tCur: 0,
+  ghostBullets: new Map(), blink: 0,
+  broke: [], brokeAll: [], keyAcc: 0,
+  feed: [], banner: null
+};
+window.PVP = PVP;
+
+function pvpReset() {
+  PVP.kind = ''; PVP.sim = false; PVP.match = null; PVP.bracket = null; PVP.champion = 0;
+  PVP.ids = []; PVP.team = {}; PVP.myTank = null;
+  PVP.live = false; PVP.reported = false; PVP.pending = null; PVP.inp = null;
+  PVP.snapPrev = PVP.snapCur = null; PVP.ghostBullets.clear();
+  PVP.broke.length = 0; PVP.brokeAll.length = 0; PVP.mineCount = 0;
+  PVP.feed.length = 0; PVP.banner = null;
+}
+function pvpSimulating() { return PVP.sim; }
+function pvpColor(side) { return (PVP.kind === 'teams' ? TEAM_COLORS : DUEL_COLORS)[side ? 1 : 0]; }
+function pvpSideName(side) {
+  if (PVP.kind === 'teams') return TEAM_NAMES[side ? 1 : 0];
+  const m = PVP.match;
+  if (!m) return side ? 'RED' : 'BLUE';
+  const who = m.ids.filter(id => (PVP.team[id] ? 1 : 0) === (side ? 1 : 0));
+  return who.map(playerName).join(' + ') || (side ? 'RED' : 'BLUE');
+}
+function pvpBanner(big, sub, color, secs) { PVP.banner = { big, sub: sub || '', color: color || '#ffe9a8', t: secs || 2.6 }; }
+
+/** whole-tournament state: kind, who is simulating, the bracket, the current match */
+function pvpState(m) {
+  PVP.kind = m.kind; PVP.target = m.target || 3;
+  PVP.arenaHost = m.arenaHost; PVP.sim = (m.arenaHost === NET.id);
+  PVP.bracket = m.bracket || null;
+  PVP.champion = (m.bracket && m.bracket.champion) || 0;
+  PVP.match = m.match || null;
+  if (PVP.match) { PVP.ids = PVP.match.ids.slice(); PVP.team = PVP.match.team; }
+  NET.phase = 'pvp';
+  if (G.scene !== 'play') { G.scene = 'pvpgap'; G.mode = '1p'; netFit(); }
+}
+
+/** a fresh round: everyone builds the identical maze from the seed */
+function pvpRound(m) {
+  PVP.arenaHost = m.arenaHost; PVP.sim = (m.arenaHost === NET.id);
+  PVP.target = m.target || PVP.target;
+  PVP.ids = m.ids.slice(); PVP.team = m.team;
+  if (PVP.match) { PVP.match.wins = m.wins; PVP.match.round = m.round; PVP.match.ids = PVP.ids; PVP.match.team = m.team; }
+  else PVP.match = { ids: PVP.ids, team: m.team, wins: m.wins, round: m.round, label: m.label || '' };
+
+  PVP.live = true; PVP.reported = false; PVP.pending = null;
+  PVP.dur = m.dur || 75; PVP.time = PVP.dur;
+  PVP.seq = 0; PVP.sendAcc = 0; PVP.mineCount = 0; PVP.inp = null;
+  PVP.snapPrev = PVP.snapCur = null; PVP.ghostBullets.clear();
+  PVP.broke.length = 0; PVP.brokeAll.length = 0; PVP.keyAcc = 0;
+
+  G.mode = 'pvp'; G.scene = 'play'; netFit();
+  pvpBuildArena(m.seed >>> 0);
+  G.freeze = m.lock || 1.3;
+  pvpBanner('ROUND ' + m.round, PVP.match.label, '#ffe9a8', 1.6);
+}
+
+function pvpBuildArena(seed) {
+  const n = PVP.ids.length;
+  const cells = resetArena(seed, n <= 2 ? 0.5 : 0.34);
+  const spots = pvpSpawns(cells);
+  PVP.myTank = null;
+  PVP.ids.forEach((id, i) => {
+    const side = PVP.team[id] ? 1 : 0;
+    const t = makeTank('player1', spots[i].x, spots[i].y, true, null, null);
+    t.id = id; t.team = side;
+    t.def = Object.assign({}, TYPES.player1, { color: pvpColor(side) });
+    t.label = playerName(id);
+    t.body = t.turret = side ? Math.PI : 0;
+    t.spawnGuard = 1.4;
+    if (id === NET.id) { t.ctrl = CTRL1; t.pad = 0; PVP.myTank = t; }
+    else { t.net = { mx: 0, my: 0, a: t.turret, f: 0, mc: 0 }; t.mcSeen = 0; }
+    tanks.push(t);
+  });
+}
+
+/** Team 0 starts near the left opening, team 1 near the right. The maze is
+ *  mirrored left/right by buildMaze, so the two ends are the same fight. */
+function pvpSpawns(cells) {
+  const anchors = [cellAt(2, Math.floor(ROWS / 2)), cellAt(COLS - 3, Math.floor(ROWS / 2))];
+  const bySide = [[], []];
+  PVP.ids.forEach((id, i) => bySide[PVP.team[id] ? 1 : 0].push(i));
+  const open = cells.map(c => cellAt(c.c, c.r)).filter(p => !circleHitsWall(p.x, p.y, 17));
+  const used = [], out = [];
+  for (let s = 0; s < 2; s++) {
+    const a = anchors[s];
+    const near = open.slice().sort((p, q) =>
+      (Math.hypot(p.x - a.x, p.y - a.y)) - (Math.hypot(q.x - a.x, q.y - a.y)));
+    let k = 0;
+    for (const idx of bySide[s]) {
+      let spot = null;
+      while (k < near.length) {
+        const p = near[k++];
+        if (used.some(u => Math.hypot(u.x - p.x, u.y - p.y) < 58)) continue;
+        spot = p; break;
+      }
+      used.push(spot || a); out[idx] = spot || a;
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ arena host
+/** Another machine's controls arrived. Park them; the sim reads them next step. */
+function pvpApplyInput(m) {
+  if (!PVP.sim) return;
+  const t = tanks.find(x => x.id === m.id);
+  if (t && t.net) { t.net.mx = m.mx; t.net.my = m.my; t.net.a = m.a; t.net.f = m.f; t.net.mc = m.mc; }
+}
+/** called from update()'s tank loop for every tank a remote player owns */
+function netDriveTank(t, dt) {
+  const n = t.net;
+  const inp = { mx: n.mx, my: n.my, aim: n.a, fire: !!n.f, mine: n.mc > t.mcSeen };
+  if (inp.mine) t.mcSeen = n.mc;
+  moveTank(t, inp, dt);
+  actTank(t, inp);
+}
+window.netDriveTank = netDriveTank;
+
+function pvpHostStep(dt) {
+  PVP.blink += dt;
+  if (PVP.live) { PVP.time = Math.max(0, PVP.time - dt); pvpJudgeRound(dt); }
+  PVP.sendAcc += dt;
+  if (PVP.sendAcc >= 1 / 30) { PVP.sendAcc = 0; pvpSendWorld(); }
+}
+window.pvpHostStep = pvpHostStep;
+
+/** A round is over when a side is wiped out or the clock runs down. The half
+ *  second of grace is what makes mutual destruction read as a draw instead of
+ *  as a win for whoever's explosion resolved one frame earlier. */
+function pvpJudgeRound(dt) {
+  if (PVP.reported) return;
+  const alive = [0, 0];
+  for (const t of tanks) if (t.alive) alive[t.team]++;
+  let win = null, reason = '';
+  if (!alive[0] && !alive[1]) { win = -1; reason = 'mutual destruction'; }
+  else if (!alive[0]) win = 1;
+  else if (!alive[1]) win = 0;
+  else if (PVP.time <= 0) { win = alive[0] === alive[1] ? -1 : (alive[0] > alive[1] ? 0 : 1); reason = 'time'; }
+  if (win === null) { PVP.pending = null; return; }
+  if (!PVP.pending) { PVP.pending = { t: 0.55 }; return; }
+  PVP.pending.t -= dt;
+  if (PVP.pending.t <= 0) {
+    PVP.reported = true; PVP.live = false;
+    netSend({ t: 'rend', win, reason });
+  }
+}
+
+function pvpSendWorld() {
+  if (!NET.on) return;
+  const tk = tanks.map(t => [Math.round(t.x), Math.round(t.y), Math.round(t.body * 100),
+    Math.round(t.turret * 100), (t.alive ? 1 : 0) | (t.spawnGuard > 0 ? 2 : 0), t.mines]);
+  const bl = bullets.map(b => [b.id, Math.round(b.x), Math.round(b.y)]);
+  const mn = mines.map(m => [Math.round(m.x), Math.round(m.y), m.t < 1.2 ? 1 : 0]);
+  const msg = { t: 'w', k: ++PVP.seq, tk, bl, mn, ti: Math.round(PVP.time * 10) };
+  if (PVP.broke.length) { msg.dg = PVP.broke.slice(); PVP.broke.length = 0; }
+  // once a second, the full list of shattered blocks, so a late joiner or a
+  // dropped packet cannot leave someone shooting at a wall that is not there
+  if (++PVP.keyAcc >= 30) { PVP.keyAcc = 0; if (PVP.brokeAll.length) msg.bk = PVP.brokeAll.slice(); }
+  netSend(msg);
+}
+
+/** killTank() hands PVP the death. Only the arena host may score it. */
+function pvpOnKill(t, killer) {
+  if (t === PVP.myTank) SFX.dead();
+  if (!PVP.sim || PVP.reported) return;
+  netSend({ t: 'frag', v: t.id, k: (killer && killer.id) ? killer.id : t.id });
+}
+window.pvpOnKill = pvpOnKill;
+
+// ------------------------------------------------------------------ arena guest
+function pvpBreakLocal(i) {
+  const c = i % COLS, r = Math.floor(i / COLS);
+  if (r < 0 || r >= ROWS || c < 0 || c >= COLS || grid[r][c] === 0) return;
+  breakCell(c, r);
+}
+function pvpApplyWorld(m) {
+  if (PVP.sim || G.mode !== 'pvp') return;
+  if (PVP.snapCur && m.k <= PVP.snapCur.k) return;         // out of order, ignore
+  PVP.snapPrev = PVP.snapCur || m; PVP.tPrev = PVP.snapCur ? PVP.tCur : performance.now() - 33;
+  PVP.snapCur = m; PVP.tCur = performance.now();
+  if (m.dg) for (const i of m.dg) pvpBreakLocal(i);
+  if (m.bk) for (const i of m.bk) pvpBreakLocal(i);
+  if (m.ti != null) PVP.time = m.ti / 10;
+  for (let i = 0; i < tanks.length; i++) {
+    const t = tanks[i], e = m.tk[i];
+    if (!e) continue;
+    const alive = (e[4] & 1) !== 0;
+    if (t.alive && !alive) {
+      t.alive = false;
+      boomSmall(e[0], e[1], t.def.color); SFX.pop(); shake = Math.max(shake, 9);
+      if (t === PVP.myTank) SFX.dead();
+    } else if (!t.alive && alive) { t.alive = true; t.x = e[0]; t.y = e[1]; }
+    t.mines = e[5];
+  }
+}
+
+/** Runs instead of the simulation on every machine that is not the arena host. */
+function pvpClientStep(dt) {
+  PVP.blink += dt;
+  if (PVP.live) PVP.time = Math.max(0, PVP.time - dt);
+  const cur = PVP.snapCur;
+  if (cur) {
+    const prev = PVP.snapPrev || cur;
+    const span = Math.max(16, PVP.tCur - PVP.tPrev);
+    // render one snapshot in the past, so there is always a pair to sit between
+    const a = clamp((performance.now() - span - PVP.tPrev) / span, 0, 1.8);
+    for (let i = 0; i < tanks.length; i++) {
+      const t = tanks[i], c = cur.tk[i], p = (prev.tk && prev.tk[i]) || c;
+      if (!c) continue;
+      const x = p[0] + (c[0] - p[0]) * a, y = p[1] + (c[1] - p[1]) * a;
+      t.spawnGuard = (c[4] & 2) ? 0.5 : 0;
+      if (t === PVP.myTank && t.alive) { t.authX = x; t.authY = y; continue; }
+      t.x = x; t.y = y;
+      t.body = lerpAngle(p[2] / 100, c[2] / 100, a);
+      t.turret = lerpAngle(p[3] / 100, c[3] / 100, a);
+      if (t.alive) stampTread(t);
+    }
+    pvpGhostBullets(cur, prev, a);
+    mines.length = 0;
+    for (const e of cur.mn) mines.push({ x: e[0], y: e[1], t: e[2] ? 0.6 : 2.0, blink: PVP.blink });
+  }
+
+  // your own tank is simulated locally so aiming and driving stay instant, then
+  // pulled gently back onto whatever the arena host says actually happened
+  const t = PVP.myTank;
+  if (t && t.alive) {
+    if (G.freeze <= 0) {
+      const inp = readLocalInput(t);
+      moveTank(t, inp, dt);
+      if (inp.mine) PVP.mineCount++;
+      PVP.inp = { mx: +inp.mx.toFixed(2), my: +inp.my.toFixed(2),
+                  a: +inp.aim.toFixed(3), f: inp.fire ? 1 : 0, mc: PVP.mineCount };
+    }
+    if (t.authX != null) {
+      const dx = t.authX - t.x, dy = t.authY - t.y, d = Math.hypot(dx, dy);
+      if (d > 60) { t.x = t.authX; t.y = t.authY; }
+      else if (d > 0.5) { t.x += dx * 0.14; t.y += dy * 0.14; }
+    }
+    stampTread(t);
+  }
+  PVP.sendAcc += dt;
+  if (PVP.sendAcc >= 1 / 30) { PVP.sendAcc = 0; if (PVP.inp) netSend(Object.assign({ t: 'i' }, PVP.inp)); }
+}
+window.pvpClientStep = pvpClientStep;
+
+function pvpGhostBullets(cur, prev, a) {
+  const pm = new Map();
+  if (prev.bl) for (const e of prev.bl) pm.set(e[0], e);
+  bullets.length = 0;
+  const seen = new Set();
+  for (const e of cur.bl) {
+    const id = e[0], p = pm.get(id) || e;
+    seen.add(id);
+    let g = PVP.ghostBullets.get(id);
+    if (!g) { g = { id, r: 4, color: '#ffe08a', trail: [] }; PVP.ghostBullets.set(id, g); }
+    g.x = p[1] + (e[1] - p[1]) * a;
+    g.y = p[2] + (e[2] - p[2]) * a;
+    g.trail.push({ x: g.x, y: g.y }); if (g.trail.length > 9) g.trail.shift();
+    bullets.push(g);
+  }
+  for (const id of [...PVP.ghostBullets.keys()]) if (!seen.has(id)) PVP.ghostBullets.delete(id);
+}
+
+// ------------------------------------------------------------------ pvp results
+function pvpFrag(victim, killer) {
+  PVP.feed.push({ v: playerName(victim), k: killer === victim ? null : playerName(killer),
+                  vt: PVP.team[victim] ? 1 : 0, kt: PVP.team[killer] ? 1 : 0, t: 4.5 });
+  if (PVP.feed.length > 6) PVP.feed.shift();
+}
+function pvpRoundResult(m) {
+  PVP.live = false; PVP.reported = true;
+  if (PVP.match) PVP.match.wins = m.wins;
+  if (m.win === 0 || m.win === 1) {
+    const won = PVP.myTank && PVP.myTank.team === m.win;
+    pvpBanner(pvpSideName(m.win) + ' TAKES IT',
+      m.reason === 'forfeit' ? 'by forfeit' : (m.wins[0] + ' — ' + m.wins[1]),
+      won ? '#5ee27a' : pvpColor(m.win), 3.0);
+    SFX[won ? 'clear' : 'dead']();
+  } else {
+    pvpBanner('DRAW', m.reason || 'nobody left standing', '#8b95a5', 3.0);
+  }
+}
+function pvpMatchResult(m) {
+  const names = (m.names && m.names.w || []).join(' + ');
+  const iWon = m.winners.includes(NET.id);
+  pvpBanner(m.label + ': ' + (names || '???'),
+    iWon ? 'you are through' : (m.wins[0] + ' — ' + m.wins[1]), iWon ? '#5ee27a' : '#ffd166', 4.2);
+  if (m.winners.includes(NET.id)) toast('you won the ' + m.label.toLowerCase(), '#5ee27a');
+  else if (m.losers.includes(NET.id)) toast('knocked out in the ' + m.label.toLowerCase(), '#ff6b6b');
+  PVP.live = false; PVP.match = null;
+  G.scene = 'pvpgap'; G.mode = '1p'; netFit();
+}
+
 // ------------------------------------------------------------------ input
 const nameEl = () => document.getElementById('nameInput');
-function showNameEntry() {
+function showNameEntry(intent) {
+  NET.intent = FORMATS.includes(intent) ? intent : 'race';
   G.scene = 'nameentry'; VWset(W);
   const el = nameEl();
   el.style.display = 'block';
@@ -220,7 +581,13 @@ function netKeys(pressed, keys) {
   }
   if (G.scene === 'lobby') {
     if (pressed('Space')) { NET.ready = !NET.ready; netSend({ t: 'ready', v: NET.ready }); }
-    if (pressed('Enter') || pressed('NumpadEnter')) { if (NET.id === NET.hostId) netSend({ t: 'start' }); }
+    if (pressed('Enter') || pressed('NumpadEnter')) { if (isHost()) netSend({ t: 'start' }); }
+    if (pressed('KeyM') && isHost()) {
+      netSend({ t: 'format', v: FORMATS[(FORMATS.indexOf(NET.format) + 1) % FORMATS.length] });
+    }
+    if (pressed('KeyT') && NET.format === 'teams') {
+      const mine = me(); netSend({ t: 'team', v: mine && mine.team ? 0 : 1 });
+    }
     if (pressed('Escape')) { netLeave(); }
     return true;
   }
@@ -229,8 +596,12 @@ function netKeys(pressed, keys) {
     if (pressed('Escape')) netLeave();
     return true;
   }
+  if (G.scene === 'pvpgap') {
+    if (pressed('Escape')) netLeave();
+    return true;
+  }
   if (G.scene === 'results') {
-    if (pressed('Enter') || pressed('NumpadEnter')) { if (NET.id === NET.hostId) netSend({ t: 'lobby' }); }
+    if (pressed('Enter') || pressed('NumpadEnter')) { if (isHost()) netSend({ t: 'lobby' }); }
     if (pressed('Escape')) netLeave();
     return true;
   }
@@ -249,6 +620,7 @@ function cycleFocus(dir) {
 function netLeave() {
   if (NET.ws) { try { NET.ws.close(); } catch (e) {} }
   NET.on = false; NET.ws = null; NET.players = []; NET.peers.clear();
+  pvpReset();
   G.mode = '1p'; G.scene = 'menu'; VWset(W);
 }
 window.netLeave = netLeave;
@@ -265,7 +637,7 @@ addEventListener('mousedown', (e) => {
 });
 
 // ------------------------------------------------------------------ drawing
-function slotColor(p) { return p && p.slot >= 0 ? SLOT_COLORS[p.slot % 4] : '#8b95a5'; }
+function slotColor(p) { return p && p.slot >= 0 ? SLOT_COLORS[p.slot % SLOT_COLORS.length] : '#8b95a5'; }
 
 function drawMini(px, py, scale, p) {
   const peer = p.id === NET.id ? null : NET.peers.get(p.id);
@@ -387,7 +759,7 @@ function drawToasts(x, y, w) {
   }
 }
 
-/** right-hand rail during your own run */
+/** right-hand rail during your own race run */
 function netSidebar() {
   const x = W;
   ctx.fillStyle = '#12151c'; ctx.fillRect(x, 0, PANEL, H);
@@ -418,6 +790,107 @@ function netSidebar() {
 }
 window.netSidebar = netSidebar;
 
+// ------------------------------------------------------------------ pvp hud
+function pvpHud() {
+  const m = PVP.match;
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(8,10,14,0.82)'; ctx.fillRect(0, 0, W, 42);
+
+  if (m) {
+    ctx.font = 'bold 17px ui-monospace,monospace';
+    ctx.textAlign = 'left'; ctx.fillStyle = pvpColor(0);
+    ctx.fillText(pvpSideName(0).slice(0, 24), 16, 18);
+    ctx.textAlign = 'right'; ctx.fillStyle = pvpColor(1);
+    ctx.fillText(pvpSideName(1).slice(0, 24), W - 16, 18);
+
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 22px ui-monospace,monospace'; ctx.fillStyle = '#e8ecf1';
+    ctx.fillText(m.wins[0] + '  —  ' + m.wins[1], W / 2, 17);
+    ctx.font = 'bold 11px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
+    ctx.fillText((m.label || '') + '  ·  ROUND ' + m.round + '  ·  FIRST TO ' + PVP.target, W / 2, 34);
+
+    // win pips either side of the score
+    for (let s = 0; s < 2; s++) for (let i = 0; i < PVP.target; i++) {
+      const x = s ? W / 2 + 96 + i * 15 : W / 2 - 96 - i * 15;
+      ctx.fillStyle = i < m.wins[s] ? pvpColor(s) : '#2a303c';
+      ctx.beginPath(); ctx.arc(x, 17, 5, 0, TAU); ctx.fill();
+    }
+    // round clock
+    const frac = clamp(PVP.time / (PVP.dur || 75), 0, 1);
+    ctx.fillStyle = '#20242e'; ctx.fillRect(0, 42, W, 3);
+    ctx.fillStyle = PVP.time < 15 ? '#ff6b6b' : '#5f6874'; ctx.fillRect(0, 42, W * frac, 3);
+  }
+
+  pvpDrawFeed();
+  pvpDrawMines();
+  ctx.restore();
+
+  if (PVP.banner) {
+    // a centred plate, not a full-width band: the spawn corners are exactly
+    // where the band used to fall, and you need to see who you are shooting at
+    const b = PVP.banner, a = clamp(b.t / 0.7, 0, 1);
+    ctx.save(); ctx.globalAlpha = a; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = 'bold 54px ui-monospace,monospace';
+    const pw = Math.max(360, ctx.measureText(b.big).width + 90);
+    ctx.fillStyle = 'rgba(6,8,12,0.78)';
+    ctx.beginPath(); ctx.roundRect(W / 2 - pw / 2, H / 2 - 76, pw, b.sub ? 116 : 84, 14); ctx.fill();
+    ctx.lineWidth = 8; ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.strokeText(b.big, W / 2, H / 2 - 30); ctx.fillStyle = b.color; ctx.fillText(b.big, W / 2, H / 2 - 30);
+    if (b.sub) { ctx.font = 'bold 17px ui-monospace,monospace'; ctx.fillStyle = '#c3cad4'; ctx.fillText(b.sub, W / 2, H / 2 + 18); }
+    ctx.restore();
+  }
+  if (G.freeze > 0) {
+    ctx.save(); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.globalAlpha = clamp(G.freeze, 0, 1);
+    ctx.font = 'bold 84px ui-monospace,monospace';
+    ctx.lineWidth = 9; ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+    const n = Math.max(1, Math.ceil(G.freeze));
+    ctx.strokeText(n, W / 2, H / 2 + 122); ctx.fillStyle = '#ffe9a8'; ctx.fillText(n, W / 2, H / 2 + 122);
+    ctx.restore();
+  }
+  if (!PVP.myTank) {
+    ctx.save(); ctx.textAlign = 'center'; ctx.font = 'bold 13px ui-monospace,monospace';
+    ctx.fillStyle = '#ff9c3d'; ctx.fillText('WATCHING — YOU ARE NOT IN THIS MATCH', W / 2, H - 18);
+    ctx.restore();
+  }
+}
+window.pvpHud = pvpHud;
+
+function pvpDrawFeed() {
+  ctx.textAlign = 'right'; ctx.font = 'bold 12px ui-monospace,monospace';
+  let y = 62;
+  for (const f of PVP.feed) {
+    ctx.globalAlpha = Math.min(1, f.t / 0.8);
+    const txt = f.k ? f.k + '  ⌁  ' + f.v : f.v + '  slopped themselves';
+    const w = ctx.measureText(txt).width + 16;
+    ctx.fillStyle = 'rgba(6,8,12,0.7)'; ctx.fillRect(W - 12 - w, y - 10, w, 20);
+    if (f.k) {
+      ctx.fillStyle = pvpColor(f.kt);
+      ctx.fillText(f.k, W - 20 - ctx.measureText('  ⌁  ' + f.v).width, y);
+      ctx.fillStyle = '#8b95a5'; ctx.fillText('  ⌁  ', W - 20 - ctx.measureText(f.v).width, y);
+      ctx.fillStyle = pvpColor(f.vt); ctx.fillText(f.v, W - 20, y);
+    } else {
+      ctx.fillStyle = pvpColor(f.vt); ctx.fillText(txt, W - 20, y);
+    }
+    ctx.globalAlpha = 1;
+    y += 22;
+  }
+}
+function pvpDrawMines() {
+  const t = PVP.myTank;
+  if (!t) return;
+  ctx.textAlign = 'left'; ctx.font = 'bold 12px ui-monospace,monospace';
+  ctx.fillStyle = t.alive ? '#8b95a5' : '#ff6b6b';
+  ctx.fillText(t.alive ? 'MINES' : 'DESTROYED', 16, H - 20);
+  if (!t.alive) return;
+  for (let i = 0; i < t.def.mines; i++) {
+    ctx.fillStyle = i < t.mines ? '#ff4d4d' : '#3a4150';
+    ctx.beginPath(); ctx.arc(78 + i * 16, H - 20, 5, 0, TAU); ctx.fill();
+  }
+}
+
+// ------------------------------------------------------------------ scenes
 function wireNameInput() {
   const el = nameEl();
   if (!el) return;
@@ -450,6 +923,7 @@ function netRender() {
   NET.hitboxes = [];
   if (G.scene === 'nameentry') { drawNameEntry(); return; }
   if (G.scene === 'lobby') { drawLobby(); return; }
+  if (G.scene === 'pvpgap') { drawPvpGap(); return; }
   if (G.scene === 'results') { drawResults(); return; }
   // spectate
   if (!NET.racer) {
@@ -481,11 +955,13 @@ function netRender() {
 window.netRender = netRender;
 
 function drawNameEntry() {
+  const pvpish = NET.intent !== 'race';
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 54px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
-  ctx.fillText('LAN RACE', W / 2, 190);
+  ctx.font = 'bold 54px ui-monospace,monospace'; ctx.fillStyle = pvpish ? '#ff6ec7' : '#ffd166';
+  ctx.fillText(pvpish ? 'LAN PVP' : 'LAN RACE', W / 2, 190);
   ctx.font = '15px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
-  ctx.fillText('four separate runs · same levels · watch each other suffer', W / 2, 232);
+  ctx.fillText(pvpish ? 'one arena · bracket duels or team battle · no respawns'
+                      : 'four separate runs · same levels · watch each other suffer', W / 2, 232);
   ctx.font = 'bold 18px ui-monospace,monospace'; ctx.fillStyle = '#c3cad4';
   ctx.fillText('type your name, then ENTER', W / 2, 300);
   ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
@@ -499,67 +975,212 @@ function drawNameEntry() {
   }
 }
 
+function formatChips(cx, y) {
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const labels = { race: 'RACE', bracket: 'BRACKET', teams: 'TEAMS' };
+  const cw = 168, gap = 12, total = FORMATS.length * cw + (FORMATS.length - 1) * gap;
+  let x = cx - total / 2;
+  for (const f of FORMATS) {
+    const on = NET.format === f;
+    ctx.fillStyle = on ? 'rgba(255,209,102,0.12)' : 'rgba(255,255,255,0.03)';
+    ctx.beginPath(); ctx.roundRect(x, y, cw, 38, 9); ctx.fill();
+    ctx.strokeStyle = on ? '#ffd166' : '#2a303c'; ctx.lineWidth = on ? 2.5 : 1.5; ctx.stroke();
+    ctx.font = 'bold 16px ui-monospace,monospace';
+    ctx.fillStyle = on ? '#ffd166' : '#5f6874';
+    ctx.fillText(labels[f], x + cw / 2, y + 20);
+    x += cw + gap;
+  }
+  ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
+  ctx.fillText(FORMAT_BLURB[NET.format], cx, y + 58);
+  ctx.font = 'bold 13px ui-monospace,monospace';
+  ctx.fillStyle = isHost() ? '#5ee27a' : '#3a4150';
+  ctx.fillText(isHost() ? 'M  change format' : 'the host picks the format', cx, y + 82);
+}
+
+function playerChip(x, y, w, h, p, color, extra) {
+  ctx.fillStyle = p ? 'rgba(255,255,255,0.045)' : 'rgba(255,255,255,0.015)';
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 9); ctx.fill();
+  ctx.strokeStyle = p ? color : '#262c36'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 18px ui-monospace,monospace';
+  ctx.fillStyle = p ? '#e8ecf1' : '#39414f';
+  ctx.fillText(p ? p.name : 'waiting for a tank…', x + 14, y + h / 2);
+  if (!p) return;
+  let tag = x + 26 + ctx.measureText(p.name).width;
+  ctx.font = 'bold 12px ui-monospace,monospace';
+  if (p.id === NET.hostId) { ctx.fillStyle = '#ffd166'; ctx.fillText('HOST', tag, y + h / 2); tag += 46; }
+  if (p.id === NET.id) { ctx.fillStyle = '#8b95a5'; ctx.fillText('you', tag, y + h / 2); }
+  ctx.textAlign = 'right';
+  ctx.font = 'bold 13px ui-monospace,monospace';
+  ctx.fillStyle = p.ready ? '#5ee27a' : '#7f8896';
+  ctx.fillText(extra != null ? extra : (p.ready ? 'READY' : 'not ready'), x + w - 14, y + h / 2);
+  ctx.textAlign = 'left';
+}
+
 function drawLobby() {
   hideNameEntry();
   const CW = cv.width;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = 'bold 46px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
-  ctx.fillText('RACE LOBBY', CW / 2, 74);
-  ctx.font = '14px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
-  ctx.fillText('tell your friends to open this in a browser on the same wifi:', CW / 2, 116);
-  ctx.font = 'bold 26px ui-monospace,monospace'; ctx.fillStyle = '#5ee27a';
-  ctx.fillText(location.origin, CW / 2, 152);
+  ctx.font = 'bold 44px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
+  ctx.fillText('TANK SLOP  ·  LAN LOBBY', CW / 2, 58);
+  ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
+  ctx.fillText('same wifi, this address:', CW / 2, 92);
+  ctx.font = 'bold 22px ui-monospace,monospace'; ctx.fillStyle = '#5ee27a';
+  ctx.fillText(location.origin, CW / 2, 118);
 
-  const bw = 720, bx = (CW - bw) / 2;
-  let y = 200;
-  ctx.textAlign = 'left';
-  for (let i = 0; i < 4; i++) {
-    const p = allRacers().find(q => q.slot === i);
-    ctx.fillStyle = p ? 'rgba(255,255,255,0.045)' : 'rgba(255,255,255,0.015)';
-    ctx.beginPath(); ctx.roundRect(bx, y, bw, 52, 10); ctx.fill();
-    ctx.strokeStyle = p ? slotColor(p) : '#262c36'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.font = 'bold 15px ui-monospace,monospace';
-    ctx.fillStyle = p ? slotColor(p) : '#3a4150';
-    ctx.fillText('P' + (i + 1), bx + 18, y + 26);
-    ctx.font = 'bold 20px ui-monospace,monospace';
-    ctx.fillStyle = p ? '#e8ecf1' : '#39414f';
-    ctx.fillText(p ? p.name : 'waiting for a tank…', bx + 66, y + 26);
-    if (p) {
-      ctx.font = 'bold 14px ui-monospace,monospace';
-      if (p.id === NET.hostId) { ctx.fillStyle = '#ffd166'; ctx.fillText('HOST', bx + 330, y + 26); }
-      if (p.id === NET.id) { ctx.fillStyle = '#8b95a5'; ctx.fillText('you', bx + 400, y + 26); }
-      ctx.textAlign = 'right';
-      ctx.fillStyle = p.ready ? '#5ee27a' : '#7f8896';
-      ctx.fillText(p.ready ? 'READY' : 'not ready', bx + bw - 18, y + 26);
-      ctx.textAlign = 'left';
-    }
-    y += 62;
-  }
+  formatChips(CW / 2, 146);
+
+  const ps = allRacers();
+  if (NET.format === 'teams') drawTeamLobby(CW, ps);
+  else drawListLobby(CW, ps);
+
   const specs = NET.players.filter(p => !p.racer);
+  ctx.textAlign = 'center';
   if (specs.length) {
-    ctx.textAlign = 'center'; ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
-    ctx.fillText('spectators: ' + specs.map(s => s.name).join(', '), CW / 2, y + 10);
+    ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
+    ctx.fillText('spectators: ' + specs.map(s => s.name).join(', ').slice(0, 90), CW / 2, 566);
   }
 
-  ctx.textAlign = 'center';
-  const rs = allRacers();
-  const allReady = rs.length > 0 && rs.every(p => p.ready);
-  ctx.font = 'bold 20px ui-monospace,monospace';
+  const allReady = ps.length > 0 && ps.every(p => p.ready);
+  const enough = NET.format === 'race' ? ps.length >= 1 : ps.length >= 2;
+  ctx.font = 'bold 19px ui-monospace,monospace';
   ctx.fillStyle = NET.ready ? '#5ee27a' : '#ffd166';
-  ctx.fillText(NET.racer ? (NET.ready ? 'SPACE  un-ready' : 'SPACE  ready up') : 'you are a spectator — sit tight', CW / 2, 508);
-  if (NET.id === NET.hostId && NET.racer) {
-    ctx.fillStyle = allReady ? '#5ee27a' : '#7f8896';
-    ctx.fillText(allReady ? 'ENTER  START THE RACE' : 'ENTER  start anyway (' + rs.filter(p => p.ready).length + '/' + rs.length + ' ready)', CW / 2, 544);
+  ctx.fillText(NET.racer ? (NET.ready ? 'SPACE  un-ready' : 'SPACE  ready up') : 'you are a spectator — sit tight', CW / 2, 596);
+  if (isHost() && NET.racer) {
+    ctx.fillStyle = !enough ? '#ff6b6b' : (allReady ? '#5ee27a' : '#7f8896');
+    ctx.fillText(!enough ? 'need at least 2 players for ' + NET.format.toUpperCase()
+      : (allReady ? 'ENTER  START' : 'ENTER  start anyway (' + ps.filter(p => p.ready).length + '/' + ps.length + ' ready)'), CW / 2, 626);
   } else if (NET.racer) {
-    ctx.fillStyle = '#7f8896'; ctx.fillText('waiting for the host to start', CW / 2, 544);
+    ctx.fillStyle = '#7f8896'; ctx.fillText('waiting for the host to start', CW / 2, 626);
   }
   ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
-  ctx.fillText('same 20 levels for everyone · 3 lives · furthest level wins, score breaks ties', CW / 2, 592);
-  ctx.fillText('ESC  leave the race', CW / 2, 616);
+  ctx.fillText('ESC  leave', CW / 2, 656);
+  drawToasts(20, 60, 300);
+}
+
+function drawListLobby(CW, ps) {
+  const lanes = NET.format === 'race' ? 4 : 8;
+  const cols = lanes > 4 ? 2 : 1, rows = lanes / cols;
+  const bw = cols === 2 ? 420 : 700, gap = 16, h = 44;
+  const x0 = CW / 2 - (cols * bw + (cols - 1) * gap) / 2;
+  for (let i = 0; i < lanes; i++) {
+    const p = ps.find(q => q.slot === i);
+    const cx = x0 + (i % cols) * (bw + gap), cy = 262 + Math.floor(i / cols) * (h + 10);
+    playerChip(cx, cy, bw, h, p, slotColor(p));
+    if (!p) {
+      ctx.textAlign = 'right'; ctx.font = 'bold 12px ui-monospace,monospace'; ctx.fillStyle = '#2a303c';
+      ctx.fillText('P' + (i + 1), cx + bw - 14, cy + h / 2);
+    }
+  }
+  ctx.textAlign = 'center'; ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
+  const foot = 262 + rows * (h + 10) + 10;
+  if (NET.format === 'bracket') {
+    ctx.fillText('the draw is shuffled when the host starts — byes go to whoever gets lucky', CW / 2, foot);
+  } else {
+    ctx.fillText('same 20 levels for everyone · 3 lives · furthest level wins, score breaks ties', CW / 2, foot);
+  }
+}
+
+function drawTeamLobby(CW, ps) {
+  const bw = 400, gap = 40, x0 = CW / 2 - bw - gap / 2;
+  for (let s = 0; s < 2; s++) {
+    const x = x0 + s * (bw + gap);
+    ctx.textAlign = 'center'; ctx.font = 'bold 22px ui-monospace,monospace';
+    ctx.fillStyle = TEAM_COLORS[s];
+    ctx.fillText(TEAM_NAMES[s], x + bw / 2, 262);
+    const side = ps.filter(p => (p.team ? 1 : 0) === s);
+    for (let i = 0; i < 4; i++) {
+      const p = side[i], y = 286 + i * 52;
+      playerChip(x, y, bw, 44, p, TEAM_COLORS[s]);
+    }
+  }
+  ctx.textAlign = 'center'; ctx.font = 'bold 14px ui-monospace,monospace';
+  ctx.fillStyle = NET.racer ? '#5ee27a' : '#3a4150';
+  ctx.fillText('T  switch sides', CW / 2, 512);
+  ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
+  ctx.fillText('no respawns — wipe the other team to take the round. friendly fire is ON.', CW / 2, 538);
+}
+
+// ------------------------------------------------------------------ bracket art
+function drawBracket(x, y, w, h) {
+  const b = PVP.bracket;
+  if (!b || !b.rounds.length) return;
+  const cols = b.rounds.length;
+  const colW = w / (cols + 0.6), boxW = Math.min(190, colW - 18), boxH = 44;
+  for (let r = 0; r < cols; r++) {
+    const ms = b.rounds[r], slotH = h / ms.length;
+    ctx.textAlign = 'center'; ctx.font = 'bold 11px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
+    ctx.fillText(r === cols - 1 ? 'FINAL' : (cols - r === 2 ? 'SEMIS' : 'ROUND ' + (r + 1)),
+      x + r * colW + boxW / 2, y - 12);
+    ms.forEach((m, i) => {
+      const bx = x + r * colW, by = y + i * slotH + slotH / 2 - boxH / 2;
+      const current = (r === b.ri && i === b.mi && !m.winner);
+      ctx.fillStyle = current ? 'rgba(255,209,102,0.10)' : 'rgba(255,255,255,0.035)';
+      ctx.beginPath(); ctx.roundRect(bx, by, boxW, boxH, 7); ctx.fill();
+      ctx.strokeStyle = current ? '#ffd166' : '#2a303c'; ctx.lineWidth = current ? 2.5 : 1.2; ctx.stroke();
+      ctx.font = 'bold 12px ui-monospace,monospace'; ctx.textAlign = 'left';
+      [m.a, m.b].forEach((id, k) => {
+        const ty = by + 14 + k * 18;
+        const won = m.winner != null && m.winner === id;
+        const lost = m.winner != null && id != null && m.winner !== id;
+        ctx.fillStyle = id == null ? '#2f353f' : (won ? '#5ee27a' : (lost ? '#5f6874' : '#c3cad4'));
+        ctx.fillText((id == null ? '— bye —' : playerName(id)).slice(0, 12), bx + 10, ty);
+        if (id != null && (m.wins[0] || m.wins[1])) {
+          ctx.textAlign = 'right';
+          ctx.fillText(String(m.wins[k]), bx + boxW - 10, ty);
+          ctx.textAlign = 'left';
+        }
+      });
+      // elbow into the next round
+      if (r < cols - 1) {
+        const nx = x + (r + 1) * colW, ny = y + (Math.floor(i / 2) * (h / b.rounds[r + 1].length)) + (h / b.rounds[r + 1].length) / 2;
+        ctx.strokeStyle = '#242a35'; ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(bx + boxW, by + boxH / 2);
+        ctx.lineTo(bx + boxW + (nx - bx - boxW) / 2, by + boxH / 2);
+        ctx.lineTo(bx + boxW + (nx - bx - boxW) / 2, ny);
+        ctx.lineTo(nx, ny);
+        ctx.stroke();
+      }
+    });
+  }
+}
+
+/** between matches: the bracket, or the team sheet */
+function drawPvpGap() {
+  const CW = cv.width;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 38px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
+  ctx.fillText(PVP.kind === 'teams' ? 'TEAM BATTLE' : 'THE BRACKET', CW / 2, 54);
+
+  if (PVP.banner) {
+    const b = PVP.banner;
+    ctx.font = 'bold 26px ui-monospace,monospace'; ctx.fillStyle = b.color;
+    ctx.fillText(b.big, CW / 2, 100);
+    if (b.sub) { ctx.font = '14px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5'; ctx.fillText(b.sub, CW / 2, 126); }
+  } else {
+    ctx.font = '14px ui-monospace,monospace'; ctx.fillStyle = '#8b95a5';
+    ctx.fillText('next match starting…', CW / 2, 104);
+  }
+
+  if (PVP.kind === 'bracket') drawBracket(70, 190, CW - 140, 380);
+  else {
+    for (let s = 0; s < 2; s++) {
+      const x = CW / 2 - 420 + s * 440;
+      ctx.textAlign = 'center'; ctx.font = 'bold 24px ui-monospace,monospace'; ctx.fillStyle = TEAM_COLORS[s];
+      ctx.fillText(TEAM_NAMES[s], x + 200, 210);
+      const side = allRacers().filter(p => (p.team ? 1 : 0) === s);
+      side.forEach((p, i) => playerChip(x, 240 + i * 52, 400, 44, p, TEAM_COLORS[s], p.frags + ' frags'));
+    }
+  }
+  ctx.textAlign = 'center'; ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
+  ctx.fillText('ESC  leave', CW / 2, H - 30);
   drawToasts(20, 60, 300);
 }
 
 function drawResults() {
+  if (NET.resultKind === 'bracket') return drawBracketResults();
+  if (NET.resultKind === 'teams') return drawTeamResults();
   const CW = cv.width;
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
   ctx.font = 'bold 54px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
@@ -584,9 +1205,69 @@ function drawResults() {
     ctx.textAlign = 'left';
     y += 72;
   });
+  resultsFooter(CW, y + 30);
+}
+
+function drawBracketResults() {
+  const CW = cv.width, r = NET.result || {};
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 46px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
+  ctx.fillText('CHAMPION', CW / 2, 66);
+  ctx.font = 'bold 62px ui-monospace,monospace';
+  ctx.fillStyle = r.champion === NET.id ? '#5ee27a' : '#e8ecf1';
+  ctx.fillText((r.championName || '???').toUpperCase(), CW / 2, 126);
+
+  drawBracket(70, 210, CW - 140, 300);
+
+  const bw = 640, bx = (CW - bw) / 2;
+  let y = 540;
+  ctx.textAlign = 'left'; ctx.font = 'bold 13px ui-monospace,monospace';
+  NET.standings.slice(0, 4).forEach((s, i) => {
+    ctx.fillStyle = 'rgba(255,255,255,0.04)'; ctx.fillRect(bx, y - 11, bw, 24);
+    ctx.fillStyle = ['#ffd166', '#c3cad4', '#c08e4c', '#5f6874'][Math.min(i, 3)];
+    ctx.fillText('#' + s.place + '  ' + s.name + (s.id === NET.id ? ' (you)' : ''), bx + 10, y);
+    ctx.textAlign = 'right'; ctx.fillStyle = '#8b95a5';
+    ctx.fillText(s.frags + ' frags · ' + s.deaths + ' deaths', bx + bw - 10, y);
+    ctx.textAlign = 'left';
+    y += 28;
+  });
+  resultsFooter(CW, y + 16);
+}
+
+function drawTeamResults() {
+  const CW = cv.width, r = NET.result || {}, wins = r.teamWins || [0, 0];
+  const winner = wins[0] === wins[1] ? -1 : (wins[0] > wins[1] ? 0 : 1);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold 46px ui-monospace,monospace'; ctx.fillStyle = '#ffd166';
+  ctx.fillText('TEAM BATTLE OVER', CW / 2, 70);
+  ctx.font = 'bold 58px ui-monospace,monospace';
+  ctx.fillStyle = winner < 0 ? '#8b95a5' : TEAM_COLORS[winner];
+  ctx.fillText(winner < 0 ? 'DRAW' : TEAM_NAMES[winner] + ' WINS', CW / 2, 140);
+  ctx.font = 'bold 30px ui-monospace,monospace'; ctx.fillStyle = '#c3cad4';
+  ctx.fillText(wins[0] + '  —  ' + wins[1], CW / 2, 188);
+
+  for (let s = 0; s < 2; s++) {
+    const x = CW / 2 - 420 + s * 440;
+    ctx.textAlign = 'center'; ctx.font = 'bold 22px ui-monospace,monospace'; ctx.fillStyle = TEAM_COLORS[s];
+    ctx.fillText(TEAM_NAMES[s], x + 200, 240);
+    const side = NET.standings.filter(p => p.team === s);
+    ctx.font = 'bold 15px ui-monospace,monospace';
+    side.forEach((p, i) => {
+      const y = 274 + i * 30;
+      ctx.fillStyle = 'rgba(255,255,255,0.04)'; ctx.fillRect(x, y - 13, 400, 26);
+      ctx.textAlign = 'left'; ctx.fillStyle = p.id === NET.id ? '#ffd166' : '#e8ecf1';
+      ctx.fillText(p.name.slice(0, 12), x + 12, y);
+      ctx.textAlign = 'right'; ctx.fillStyle = '#8b95a5';
+      ctx.fillText(p.frags + ' frags · ' + p.deaths + ' deaths', x + 388, y);
+    });
+  }
+  resultsFooter(CW, 560);
+}
+
+function resultsFooter(CW, y) {
   ctx.textAlign = 'center'; ctx.font = 'bold 18px ui-monospace,monospace';
-  ctx.fillStyle = NET.id === NET.hostId ? '#5ee27a' : '#7f8896';
-  ctx.fillText(NET.id === NET.hostId ? 'ENTER  back to the lobby' : 'waiting for the host to reset', CW / 2, y + 30);
+  ctx.fillStyle = isHost() ? '#5ee27a' : '#7f8896';
+  ctx.fillText(isHost() ? 'ENTER  back to the lobby' : 'waiting for the host to reset', CW / 2, y);
   ctx.font = '13px ui-monospace,monospace'; ctx.fillStyle = '#5f6874';
-  ctx.fillText('ESC  leave', CW / 2, y + 58);
+  ctx.fillText('ESC  leave', CW / 2, y + 28);
 }

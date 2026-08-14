@@ -217,7 +217,7 @@ const LEVELS=[
   ['black','green','purple','white','teal'],
 ];
 
-let tanks=[], bullets=[], mines=[], parts=[], shake=0;
+let tanks=[], bullets=[], mines=[], parts=[], shake=0, bulletSeq=0;
 
 function makeTank(typeKey, x, y, isPlayer, padIdx, ctrl){
   const d=TYPES[typeKey];
@@ -244,7 +244,7 @@ function shoot(t){
   const n=bullets.reduce((a,b)=>a+(b.owner===t?1:0),0);
   if(n>=t.def.maxB) return;
   const a=t.turret, sp=t.def.bspeed;
-  bullets.push({ x:t.x+Math.cos(a)*22, y:t.y+Math.sin(a)*22,
+  bullets.push({ id:++bulletSeq, x:t.x+Math.cos(a)*22, y:t.y+Math.sin(a)*22,
     vx:Math.cos(a)*sp, vy:Math.sin(a)*sp, r:4, owner:t, bounces:t.def.bounces,
     color:t.def.color, age:0, trail:[] });
   t.cool=t.def.fire;
@@ -286,6 +286,8 @@ function killTank(t,killer){
   t.alive=false;
   boomSmall(t.x,t.y,t.def.color);
   SFX.pop(); shake=Math.max(shake,9);
+  // PVP owns its own scoring, lives and round flow — see net.js
+  if(G.mode==='pvp'){ if(window.pvpOnKill) pvpOnKill(t,killer); return; }
   if(t.isPlayer){
     SFX.dead();
     if(G.mode==='vs'){
@@ -419,7 +421,11 @@ function updateAI(t,dt){
 const CTRL1={ up:'KeyW',down:'KeyS',left:'KeyA',right:'KeyD', mine:'KeyE' };
 const CTRL2={ up:'ArrowUp',down:'ArrowDown',left:'ArrowLeft',right:'ArrowRight',
               fire:'ShiftRight', mine:'Slash', altFire:'Enter' };
-function updatePlayer(t,dt){
+// A tank is driven by an "input frame": {mx,my,aim,fire,mine}. Local devices
+// produce one here; net.js produces one from a relayed packet during PVP. Both
+// then run the same moveTank/actTank, so there is exactly one place that turns
+// intent into motion regardless of which machine the intent came from.
+function readLocalInput(t){
   const p = t.pad!=null ? pads()[t.pad] : null;
   const isP1 = t.ctrl===CTRL1, nowT = performance.now();
   let mx=0,my=0, aim=null, fire=false, mine=false, padAim=null;
@@ -448,32 +454,46 @@ function updatePlayer(t,dt){
   }
   // most-recently-moved input owns the turret
   if(padAim!==null && (!isP1 || (t.padAimT||0) >= mouse.t)) aim=padAim;
-  const len=Math.hypot(mx,my);
+  return { mx, my, aim, fire, mine };
+}
+function moveTank(t,inp,dt){
+  const len=Math.hypot(inp.mx,inp.my);
   if(len>0.05){
-    const sp=t.def.speed*dt*60, ux=mx/len, uy=my/len;
+    const sp=t.def.speed*dt*60, ux=inp.mx/len, uy=inp.my/len;
     tryMove(t, ux*sp, uy*sp);
     t.body=lerpAngle(t.body, Math.atan2(uy,ux), 0.22);
   }
-  t.turret=lerpAngle(t.turret, aim, 0.5);
-  if(fire && t.cool<=0) shoot(t);
-  if(mine) dropMine(t);
+  if(inp.aim!=null) t.turret=lerpAngle(t.turret, inp.aim, 0.5);
 }
+function actTank(t,inp){
+  if(inp.fire && t.cool<=0) shoot(t);
+  if(inp.mine) dropMine(t);
+}
+function updatePlayer(t,dt){ const inp=readLocalInput(t); moveTank(t,inp,dt); actTank(t,inp); }
 
 // ============================================================ game state
 const G={ scene:'menu', mode:'1p', level:0, lives:3, score:0, levelClear:0, roundEnd:0,
-          vsScore:[0,0], msg:'', msgT:0, best:Number(localStorage.getItem('tankslop_best')||0) };
+          freeze:0, vsScore:[0,0], msg:'', msgT:0,
+          best:Number(localStorage.getItem('tankslop_best')||0) };
 
-function spawnLevel(){
-  LRNG = (G.mode==='race' && G.raceSeed!=null)
-    ? mulberry32((G.raceSeed ^ Math.imul(G.level+1, 2654435761)) >>> 0)
-    : Math.random;
-  const density = G.mode==='vs' ? 0.5 : clamp(0.25 + G.level*0.045, 0.2, 1.0);
+const cellAt=(c,r)=>({x:c*CELL+CELL/2, y:r*CELL+CELL/2});
+/** Wipe the world and lay down a fresh maze. `seed` null = unseeded (solo/co-op),
+ *  a number = every machine that passes the same number gets the same arena. */
+function resetArena(seed, density){
+  LRNG = seed!=null ? mulberry32(seed>>>0) : Math.random;
   const reach = buildMaze(density);
   paintFloor();
   wallsDirty=true;
-  bullets=[]; mines=[]; parts=[]; tanks=[];
-  const cells=[...reach].map(k=>({c:k%COLS, r:Math.floor(k/COLS)}));
-  const at=(c,r)=>({x:c*CELL+CELL/2, y:r*CELL+CELL/2});
+  bullets=[]; mines=[]; parts=[]; tanks=[]; G.freeze=0;
+  return [...reach].map(k=>({c:k%COLS, r:Math.floor(k/COLS)}));
+}
+
+function spawnLevel(){
+  const seed = (G.mode==='race' && G.raceSeed!=null)
+    ? ((G.raceSeed ^ Math.imul(G.level+1, 2654435761)) >>> 0) : null;
+  const density = G.mode==='vs' ? 0.5 : clamp(0.25 + G.level*0.045, 0.2, 1.0);
+  const cells = resetArena(seed, density);
+  const at=cellAt;
 
   const p1s=at(2,Math.floor(ROWS/2));
   const p1=makeTank('player1',p1s.x,p1s.y,true, 0, CTRL1);
@@ -517,11 +537,32 @@ function startGame(mode){
 function flash(m){ G.msg=m; G.msgT=1.6; }
 
 // ============================================================ update
+function stampTread(t){
+  const td=Math.hypot(t.x-t.lastTread.x, t.y-t.lastTread.y);
+  if(td<=6) return;
+  fctx.strokeStyle='rgba(0,0,0,0.12)'; fctx.lineWidth=4; fctx.lineCap='round';
+  const nx=-Math.sin(t.body)*7, ny=Math.cos(t.body)*7;
+  fctx.beginPath(); fctx.moveTo(t.lastTread.x+nx,t.lastTread.y+ny); fctx.lineTo(t.x+nx,t.y+ny); fctx.stroke();
+  fctx.beginPath(); fctx.moveTo(t.lastTread.x-nx,t.lastTread.y-ny); fctx.lineTo(t.x-nx,t.y-ny); fctx.stroke();
+  t.lastTread={x:t.x,y:t.y};
+}
+function stepParticles(dt){
+  const step=dt*60;
+  for(let i=parts.length-1;i>=0;i--){
+    const p=parts[i]; p.life-=dt; if(p.life<=0){ parts.splice(i,1); continue; }
+    p.x+=p.vx*step; p.y+=p.vy*step; p.vx*=0.93; p.vy*=0.93;
+  }
+}
 function update(dt){
   if(G.scene!=='play') return;
   shake=Math.max(0, shake-dt*38);
   if(G.msgT>0) G.msgT-=dt;
+  if(G.freeze>0) G.freeze-=dt;
   aiSearchBudget=1;
+
+  // In PVP only the arena host simulates. Everyone else replays its snapshots,
+  // predicting nothing but their own tank.
+  if(G.mode==='pvp' && !pvpSimulating()){ pvpClientStep(dt); stepParticles(dt); return; }
 
   for(const t of tanks){
     if(t.cool>0) t.cool-=dt;
@@ -538,14 +579,11 @@ function update(dt){
       }
       continue;
     }
-    // tread marks
-    const td=Math.hypot(t.x-t.lastTread.x, t.y-t.lastTread.y);
-    if(td>6){ fctx.strokeStyle='rgba(0,0,0,0.12)'; fctx.lineWidth=4; fctx.lineCap='round';
-      const nx=-Math.sin(t.body)*7, ny=Math.cos(t.body)*7;
-      fctx.beginPath(); fctx.moveTo(t.lastTread.x+nx,t.lastTread.y+ny); fctx.lineTo(t.x+nx,t.y+ny); fctx.stroke();
-      fctx.beginPath(); fctx.moveTo(t.lastTread.x-nx,t.lastTread.y-ny); fctx.lineTo(t.x-nx,t.y-ny); fctx.stroke();
-      t.lastTread={x:t.x,y:t.y}; }
-    if(t.isPlayer) updatePlayer(t,dt); else updateAI(t,dt);
+    stampTread(t);
+    if(G.freeze>0) continue;                      // round-start lock: nobody drives yet
+    if(t.net) netDriveTank(t,dt);                 // another machine's player
+    else if(t.isPlayer) updatePlayer(t,dt);
+    else updateAI(t,dt);
   }
 
   // bullets
@@ -608,14 +646,11 @@ function update(dt){
     if(m.t<=0){ const ow=m.owner; mines.splice(i,1); ow.mines=Math.min(ow.def.mines,ow.mines+1); boom(m.x,m.y,58,ow); }
   }
 
-  // particles
-  for(let i=parts.length-1;i>=0;i--){
-    const p=parts[i]; p.life-=dt; if(p.life<=0){ parts.splice(i,1); continue; }
-    p.x+=p.vx*step; p.y+=p.vy*step; p.vx*=0.93; p.vy*=0.93;
-  }
+  stepParticles(dt);
 
   // progression
-  if(G.mode!=='vs'){
+  if(G.mode==='pvp'){ pvpHostStep(dt); }
+  else if(G.mode!=='vs'){
     if(G.levelClear>0){ G.levelClear-=dt;
       if(G.levelClear<=0){
         G.level++; G.score+=250;
@@ -690,7 +725,7 @@ function drawTank(t){
   ctx.restore();
   if(t.isPlayer){
     ctx.fillStyle=c; ctx.font='bold 10px ui-monospace,monospace'; ctx.textAlign='center';
-    ctx.fillText(t.def.name, t.x, t.y-24);
+    ctx.fillText(t.label||t.def.name, t.x, t.y-24);
   }
 }
 function drawBullet(b){
@@ -718,6 +753,7 @@ const VIGNETTE=(()=>{ const g=ctx.createRadialGradient(W/2,H/2,H*0.35,W/2,H/2,H*
 
 function drawHUD(){
   ctx.save();
+  if(G.mode==='pvp'){ ctx.restore(); pvpHud(); drawOverlays(); return; }
   ctx.fillStyle='rgba(8,10,14,0.72)'; ctx.fillRect(0,0,W,34);
   ctx.font='bold 15px ui-monospace,monospace'; ctx.textAlign='left'; ctx.textBaseline='middle';
   if(G.mode==='vs'){
@@ -737,6 +773,9 @@ function drawHUD(){
         ctx.beginPath(); ctx.arc(482+i*16,17,5,0,TAU); ctx.fill(); } }
   }
   ctx.restore();
+  drawOverlays();
+}
+function drawOverlays(){
   if(PERF.show){
     ctx.save();
     ctx.fillStyle='rgba(6,8,12,0.82)'; ctx.fillRect(W-206,H-56,196,46);
@@ -770,39 +809,45 @@ function drawMenu(){
   ctx.font='14px ui-monospace,monospace'; ctx.fillStyle='#8b95a5';
   ctx.fillText('a extremely legally distinct wii tanks tribute', W/2, 172);
 
-  panel(W/2-470,215,940,400);
+  panel(W/2-470,215,940,448);
   ctx.font='bold 19px ui-monospace,monospace'; ctx.fillStyle='#e8ecf1';
-  ctx.fillText('1  SOLO      2  CO-OP      3  VERSUS', W/2, 248);
-  ctx.fillStyle= (location.protocol==='http:'||location.protocol==='https:') ? '#5ee27a' : '#5f6874';
-  ctx.fillText('4  LAN RACE  —  4 players, own runs, same levels, watch live', W/2, 276);
+  ctx.fillText('1  SOLO      2  CO-OP      3  VERSUS  (same keyboard)', W/2, 246);
+  const served = location.protocol==='http:'||location.protocol==='https:';
+  ctx.fillStyle= served ? '#5ee27a' : '#5f6874';
+  ctx.fillText('4  LAN RACE  —  4 players, own runs, same levels, watch live', W/2, 272);
+  ctx.fillStyle= served ? '#ff6ec7' : '#5f6874';
+  ctx.fillText('5  LAN PVP   —  8 players, one arena: 1v1 bracket or team battle', W/2, 296);
 
   ctx.textAlign='left'; ctx.font='14px ui-monospace,monospace';
   const L=W/2-430, R=W/2+30;
-  ctx.fillStyle='#4aa3ff'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 1', L, 300);
+  ctx.fillStyle='#4aa3ff'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 1', L, 326);
   ctx.fillStyle='#c3cad4'; ctx.font='14px ui-monospace,monospace';
   ['WASD ......... drive','MOUSE ........ aim','CLICK / SPACE  shoot','E ............ drop mine']
-    .forEach((s,i)=>ctx.fillText(s,L,328+i*24));
-  ctx.fillStyle='#ff6ec7'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 2', R, 300);
+    .forEach((s,i)=>ctx.fillText(s,L,352+i*23));
+  ctx.fillStyle='#ff6ec7'; ctx.font='bold 16px ui-monospace,monospace'; ctx.fillText('PLAYER 2', R, 326);
   ctx.fillStyle='#c3cad4'; ctx.font='14px ui-monospace,monospace';
   ['ARROWS ....... drive + aim','RIGHT SHIFT .. shoot','/ ............ drop mine','(or plug in a 2nd gamepad)']
-    .forEach((s,i)=>ctx.fillText(s,R,328+i*24));
+    .forEach((s,i)=>ctx.fillText(s,R,352+i*23));
 
   ctx.fillStyle='#7f8896'; ctx.font='14px ui-monospace,monospace';
   ctx.fillText('GAMEPADS: left stick drive, right stick aim, RT shoot, B mine. Pad 1 = P1, pad 2 = P2.', L, 452);
   ctx.fillStyle='#ffd166';
-  ctx.fillText('RULES: bullets bounce off steel. wood blocks shatter. FRIENDLY FIRE IS ON. your own mine will', L, 486);
-  ctx.fillText('absolutely kill you. clear every enemy tank to advance. 20 hand-built levels, then it never stops.', L, 508);
+  ctx.fillText('RULES: bullets bounce off steel. wood blocks shatter. FRIENDLY FIRE IS ON. your own mine will', L, 482);
+  ctx.fillText('absolutely kill you. clear every enemy tank to advance. 20 hand-built levels, then it never stops.', L, 502);
+  ctx.fillStyle='#ff6ec7';
+  ctx.fillText('LAN PVP: everyone spawns in ONE arena. BRACKET = single-elim 1v1, first to 3 rounds. TEAMS =', L, 530);
+  ctx.fillText('blue vs red, last team standing takes the round, first to 5. No respawns. No lives. No mercy.', L, 550);
   ctx.fillStyle='#8b95a5';
-  ctx.fillText('P pause  •  R restart level  •  ESC back to menu', L, 548);
-  if(location.protocol==='http:'||location.protocol==='https:'){
+  ctx.fillText('P pause  •  R restart level  •  ESC back to menu', L, 578);
+  if(served){
     ctx.fillStyle='#5ee27a';
-    ctx.fillText('LAN RACE server is live at '+location.origin+' — send that to your friends.', L, 572);
+    ctx.fillText('LAN server is live at '+location.origin+' — send that to your friends.', L, 598);
   } else {
     ctx.fillStyle='#7f8896';
-    ctx.fillText('for LAN RACE: run  node server.js  in this folder, then open http://localhost:8080', L, 572);
+    ctx.fillText('for LAN modes: run  node server.js  in this folder, then open http://localhost:8080', L, 598);
   }
   ctx.textAlign='center'; ctx.fillStyle='#5f6874';
-  ctx.fillText('BEST SCORE  '+G.best, W/2, 600);
+  ctx.fillText('BEST SCORE  '+G.best, W/2, 640);
 }
 function drawOver(){
   ctx.fillStyle='rgba(6,8,12,0.78)'; ctx.fillRect(0,0,W,H);
@@ -864,13 +909,16 @@ function frame(now){
     if(pressed('Digit1')||pressed('Numpad1')) startGame('1p');
     if(pressed('Digit2')||pressed('Numpad2')) startGame('2p');
     if(pressed('Digit3')||pressed('Numpad3')) startGame('vs');
-    if(pressed('Digit4')||pressed('Numpad4')){ if(window.showNameEntry) showNameEntry(); }
+    if(pressed('Digit4')||pressed('Numpad4')){ if(window.showNameEntry) showNameEntry('race'); }
+    if(pressed('Digit5')||pressed('Numpad5')){ if(window.showNameEntry) showNameEntry('bracket'); }
     const p=pads()[0]; if(p && p.buttons[9] && p.buttons[9].pressed) startGame('1p');
   } else {
-    if(pressed('Escape')){ if(G.mode==='race' && window.netLeave) netLeave(); else G.scene='menu'; }
-    if(pressed('KeyP')) G.scene = G.scene==='pause'?'play':(G.scene==='play'?'pause':G.scene);
+    const netMode = G.mode==='race'||G.mode==='pvp';
+    if(pressed('Escape')){ if(netMode && window.netLeave) netLeave(); else G.scene='menu'; }
+    // pausing a shared arena would just freeze your tank for everyone else
+    if(pressed('KeyP') && G.mode!=='pvp') G.scene = G.scene==='pause'?'play':(G.scene==='play'?'pause':G.scene);
     // no free level resets in a race
-    if(pressed('KeyR') && G.mode!=='race' && (G.scene==='play'||G.scene==='pause')){ G.scene='play'; spawnLevel(); flash('RESET'); }
+    if(pressed('KeyR') && !netMode && (G.scene==='play'||G.scene==='pause')){ G.scene='play'; spawnLevel(); flash('RESET'); }
     if(G.scene==='over' && (pressed('Enter')||pressed('NumpadEnter'))) startGame(G.mode);
   }
   if(pressed('F3')) PERF.show=!PERF.show;

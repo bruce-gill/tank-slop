@@ -1,8 +1,18 @@
 #!/usr/bin/env node
 /*
- * TANK SLOP — LAN race server.
- * Zero dependencies. Serves the game over HTTP and relays race state over a
- * hand-rolled WebSocket. Run:  node server.js [port]
+ * TANK SLOP — LAN server.
+ * Zero dependencies. Serves the game over HTTP and relays multiplayer traffic
+ * over a hand-rolled WebSocket. Run:  node server.js [port]
+ *
+ * Three formats share one room:
+ *   race    — everyone runs their own campaign on identical seeded levels.
+ *   bracket — single-elimination 1v1 tournament in one shared arena.
+ *   teams   — blue vs red in one shared arena, last team standing wins the round.
+ *
+ * bracket and teams are the same match engine: two sides, first to N round wins.
+ * The bracket is just a wrapper that feeds it pairs and advances the winner.
+ * The server owns tournament structure and every tally; a designated client (the
+ * "arena host") owns the physics and reports round outcomes.
  */
 'use strict';
 const http = require('http');
@@ -13,8 +23,15 @@ const os = require('os');
 
 const PORT = Number(process.env.PORT || process.argv[2] || 8080);
 const ROOT = __dirname;
-const MAX_RACERS = 4;
+const MAX_RACERS = 4;            // race has four lanes
+const MAX_PLAYERS = 8;           // pvp arena holds eight
 const TOTAL_LEVELS = 20;
+const FORMATS = ['race', 'bracket', 'teams'];
+const MATCH_TARGET = { bracket: 3, teams: 5 };   // round wins needed to take a match
+const ROUND_DUR = 75;            // seconds before a round is decided on bodies alive
+const ROUND_LOCK = 1.3;          // frozen countdown at the start of each round
+const GAP_ROUND = 3400;          // ms of scoreboard between rounds
+const GAP_MATCH = 5200;          // ms of bracket screen between matches
 
 // ------------------------------------------------------------------ static
 const MIME = { '.html':'text/html; charset=utf-8', '.js':'application/javascript; charset=utf-8',
@@ -108,27 +125,48 @@ server.on('upgrade', (req, socket) => {
 // ------------------------------------------------------------------ room
 let nextId = 1;
 const clients = new Map();       // id -> client
-let phase = 'lobby';             // lobby | racing | results
+let format = 'race';             // race | bracket | teams
+let phase = 'lobby';             // lobby | racing | pvp | results
 let seed = 1;
 let standings = [];
+let resultKind = 'race';
+let lastResults = null;
 let rosterDirty = false;
+let pvp = null;
+
+// Everything scheduled by the tournament runs through here so a disconnect or a
+// trip back to the lobby can cancel the whole pending chain in one call.
+const timers = new Set();
+function later(ms, fn) { const h = setTimeout(() => { timers.delete(h); fn(); }, ms); timers.add(h); return h; }
+function clearTimers() { for (const h of timers) clearTimeout(h); timers.clear(); }
 
 function makeSeed() { return (crypto.randomBytes(4).readUInt32BE(0) >>> 0) || 1; }
+function shuffled(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); const t = a[i]; a[i] = a[j]; a[j] = t; }
+  return a;
+}
 
+function slotCap() { return format === 'race' ? MAX_RACERS : MAX_PLAYERS; }
+function inPlay(c) { return c.slot >= 0 && c.slot < slotCap(); }
+function players() { return [...clients.values()].filter(inPlay); }
 function freeSlot() {
-  const taken = new Set([...clients.values()].filter(c => c.racer).map(c => c.slot));
-  for (let i = 0; i < MAX_RACERS; i++) if (!taken.has(i)) return i;
+  const taken = new Set([...clients.values()].map(c => c.slot));
+  for (let i = 0; i < MAX_PLAYERS; i++) if (!taken.has(i)) return i;
   return -1;
 }
 function hostId() {
-  const racers = [...clients.values()].filter(c => c.racer).sort((a, b) => a.id - b.id);
-  return racers.length ? racers[0].id : 0;
+  const ps = players().sort((a, b) => a.id - b.id);
+  return ps.length ? ps[0].id : 0;
 }
+function nameOf(id) { const c = clients.get(id); return c ? c.name : '(gone)'; }
+
 function rosterMsg() {
-  return { t: 'roster', phase, hostId: hostId(), totalLevels: TOTAL_LEVELS,
+  return { t: 'roster', phase, format, hostId: hostId(), totalLevels: TOTAL_LEVELS,
     players: [...clients.values()].sort((a, b) => a.slot - b.slot || a.id - b.id).map(c => ({
-      id: c.id, name: c.name, slot: c.slot, racer: c.racer, ready: c.ready,
-      level: c.level, score: c.score, lives: c.lives, out: c.out, done: c.done
+      id: c.id, name: c.name, slot: c.slot, racer: inPlay(c), ready: c.ready, team: c.team,
+      level: c.level, score: c.score, lives: c.lives, out: c.out, done: c.done,
+      frags: c.frags, deaths: c.deaths
     })) };
 }
 function broadcast(obj, exceptId) {
@@ -138,22 +176,22 @@ function broadcast(obj, exceptId) {
 function pushRoster() { rosterDirty = true; }
 setInterval(() => { if (rosterDirty) { rosterDirty = false; broadcast(rosterMsg()); } }, 250);
 
-function racers() { return [...clients.values()].filter(c => c.racer); }
-
-function computeStandings() {
-  return racers().slice().sort((a, b) =>
+// ------------------------------------------------------------------ race format
+function computeRaceStandings() {
+  return players().slice().sort((a, b) =>
     (b.done - a.done) || (b.level - a.level) || (b.score - a.score)
   ).map((c, i) => ({ place: i + 1, id: c.id, name: c.name, level: c.level,
     score: c.score, done: c.done, out: c.out }));
 }
-function maybeFinish() {
+function maybeFinishRace() {
   if (phase !== 'racing') return;
-  const rs = racers();
+  const rs = players();
   if (!rs.length) { phase = 'lobby'; pushRoster(); return; }
   if (rs.every(c => c.out || c.done)) {
-    phase = 'results';
-    standings = computeStandings();
-    broadcast({ t: 'results', standings });
+    phase = 'results'; resultKind = 'race';
+    standings = computeRaceStandings();
+    lastResults = { t: 'results', kind: 'race', standings };
+    broadcast(lastResults);
     pushRoster();
     console.log('race over ->', standings.map(s => `${s.place}. ${s.name} L${s.level + 1} ${s.score}`).join('  |  '));
   }
@@ -162,29 +200,245 @@ function startRace() {
   phase = 'racing';
   seed = makeSeed();
   standings = [];
-  for (const c of clients.values()) {
-    c.level = 0; c.score = 0; c.lives = 3; c.out = false; c.done = false;
-    c.grid = null; c.snap = null; c.ready = false;
-  }
+  for (const c of clients.values()) resetScores(c);
   broadcast({ t: 'start', seed, totalLevels: TOTAL_LEVELS });
   pushRoster();
-  console.log('race started, seed', seed, 'racers', racers().length);
+  console.log('race started, seed', seed, 'racers', players().length);
 }
-function backToLobby() {
-  phase = 'lobby'; standings = [];
-  for (const c of clients.values()) {
-    c.ready = false; c.out = false; c.done = false; c.level = 0; c.score = 0; c.grid = null; c.snap = null;
+
+function resetScores(c) {
+  c.level = 0; c.score = 0; c.lives = 3; c.out = false; c.done = false;
+  c.grid = null; c.snap = null; c.ready = false; c.frags = 0; c.deaths = 0;
+}
+
+// ------------------------------------------------------------------ pvp
+/** Standard bracket position order, so byes spread out instead of clumping. */
+function seedOrder(size) {
+  let o = [0];
+  while (o.length < size) {
+    const n = o.length * 2, next = [];
+    for (const v of o) { next.push(v); next.push(n - 1 - v); }
+    o = next;
   }
+  return o;
+}
+function buildBracket(ids) {
+  let size = 1; while (size < ids.length) size *= 2;
+  const order = seedOrder(size);
+  const slots = order.map(i => (i < ids.length ? ids[i] : null));
+  const rounds = [];
+  let cur = slots;
+  while (cur.length > 1) {
+    const ms = [];
+    for (let i = 0; i < cur.length; i += 2) ms.push({ a: cur[i], b: cur[i + 1], wins: [0, 0], winner: null });
+    rounds.push(ms);
+    cur = new Array(ms.length).fill(null);
+  }
+  return { rounds, ri: 0, mi: 0 };
+}
+function roundLabel(fromEnd) {
+  if (fromEnd <= 1) return 'FINAL';
+  if (fromEnd === 2) return 'SEMIFINAL';
+  if (fromEnd === 3) return 'QUARTERFINAL';
+  return 'ROUND OF ' + (1 << fromEnd);
+}
+
+function publicMatch(m) {
+  if (!m) return null;
+  return { ids: m.ids, team: m.team, wins: m.wins, round: m.round, label: m.label,
+           names: m.ids.map(nameOf) };
+}
+function publicBracket() {
+  if (!pvp || !pvp.bracket) return null;
+  const b = pvp.bracket;
+  return { ri: b.ri, mi: b.mi, champion: pvp.champion || 0,
+    rounds: b.rounds.map(r => r.map(m => ({ a: m.a, b: m.b, wins: m.wins, winner: m.winner }))) };
+}
+function pvpState() {
+  return { t: 'pvp', kind: pvp.kind, arenaHost: pvp.arenaHost, target: pvp.target,
+           match: publicMatch(pvp.match), bracket: publicBracket() };
+}
+
+function startPvp(kind) {
+  const ps = players();
+  if (ps.length < 2) return false;
+  clearTimers();
+  phase = 'pvp'; standings = [];
+  for (const c of clients.values()) resetScores(c);
+  pvp = { kind, arenaHost: hostId(), target: MATCH_TARGET[kind] || 3,
+          bracket: null, match: null, elim: [], champion: 0, teamWins: [0, 0], lastW: null, roundMsg: null };
+
+  if (kind === 'bracket') {
+    pvp.bracket = buildBracket(shuffled(ps.map(c => c.id)));
+    broadcast(pvpState());
+    console.log('bracket started with', ps.length, 'players');
+    later(1400, nextBracketMatch);
+  } else {
+    const team = {};
+    for (const c of ps) team[c.id] = c.team ? 1 : 0;
+    // a one-sided "team battle" is not a battle
+    if (!ps.some(c => team[c.id] === 0)) team[ps[0].id] = 0;
+    if (!ps.some(c => team[c.id] === 1)) team[ps[ps.length - 1].id] = 1;
+    console.log('team battle started,', ps.length, 'players');
+    beginMatch({ ids: ps.map(c => c.id), team, wins: [0, 0], round: 0, label: 'TEAM BATTLE' });
+  }
+  return true;
+}
+
+function nextBracketMatch() {
+  if (!pvp || !pvp.bracket) return;
+  const b = pvp.bracket;
+  for (;;) {
+    if (b.ri >= b.rounds.length) { finishPvp(); return; }
+    const round = b.rounds[b.ri];
+    if (b.mi >= round.length) { b.ri++; b.mi = 0; continue; }
+    const m = round[b.mi];
+    if (m.a != null && !clients.has(m.a)) m.a = null;
+    if (m.b != null && !clients.has(m.b)) m.b = null;
+    if (m.a == null || m.b == null) {          // bye (or a no-show)
+      m.winner = m.a != null ? m.a : m.b;
+      if (m.winner != null) advanceWinner(m.winner);
+      b.mi++;
+      continue;
+    }
+    const team = {}; team[m.a] = 0; team[m.b] = 1;
+    beginMatch({ ids: [m.a, m.b], team, wins: [0, 0], round: 0,
+                 label: roundLabel(b.rounds.length - b.ri) });
+    return;
+  }
+}
+function advanceWinner(id) {
+  const b = pvp.bracket;
+  if (b.ri + 1 < b.rounds.length) {
+    const nm = b.rounds[b.ri + 1][Math.floor(b.mi / 2)];
+    if (b.mi % 2 === 0) nm.a = id; else nm.b = id;
+  } else {
+    pvp.champion = id;
+  }
+}
+
+function beginMatch(m) {
+  if (!pvp) return;
+  m.draws = 0; m.live = false;
+  pvp.match = m;
+  pvp.arenaHost = hostId();
+  broadcast(pvpState());
+  console.log(`match: ${m.label} — ${m.ids.map(nameOf).join(' vs ')}`);
+  later(1600, beginRound);
+}
+function beginRound() {
+  const m = pvp && pvp.match;
+  if (!m) return;
+  if (m.ids.some(id => !clients.has(id))) { handleMatchDropout(); return; }
+  m.round++; m.live = true;
+  pvp.arenaHost = hostId();
+  const msg = { t: 'round', seed: makeSeed(), round: m.round, wins: m.wins,
+                dur: ROUND_DUR, lock: ROUND_LOCK, arenaHost: pvp.arenaHost,
+                ids: m.ids, team: m.team, target: pvp.target, label: m.label };
+  pvp.roundMsg = msg; pvp.lastW = null;
+  broadcast(msg);
+  // belt and braces: if the arena host wedges, decide the round anyway. Pinned to
+  // this round number so a late timer cannot cut a later round short.
+  const rn = m.round;
+  later((ROUND_DUR + 10) * 1000, () => {
+    if (pvp && pvp.match === m && m.live && m.round === rn) onRoundEnd(pvp.arenaHost, -1, 'stalled');
+  });
+}
+function onRoundEnd(fromId, win, reason) {
+  const m = pvp && pvp.match;
+  if (!m || !m.live || fromId !== pvp.arenaHost) return;
+  m.live = false;
+  if (win === 0 || win === 1) { m.wins[win]++; if (pvp.kind === 'teams') pvp.teamWins = m.wins.slice(); }
+  else m.draws++;
+  broadcast({ t: 'rres', win, wins: m.wins, reason: reason || '' });
+  const decided = m.wins[0] >= pvp.target || m.wins[1] >= pvp.target || m.round >= pvp.target * 4;
+  later(GAP_ROUND, () => { if (pvp && pvp.match === m) (decided ? endMatch : beginRound)(); });
+}
+function endMatch() {
+  const m = pvp && pvp.match;
+  if (!m) return;
+  const winTeam = m.wins[0] === m.wins[1] ? 0 : (m.wins[0] > m.wins[1] ? 0 : 1);
+  const winners = m.ids.filter(id => m.team[id] === winTeam);
+  const losers = m.ids.filter(id => m.team[id] !== winTeam);
+  broadcast({ t: 'mres', wins: m.wins, winTeam, winners, losers, label: m.label,
+              names: { w: winners.map(nameOf), l: losers.map(nameOf) } });
+  console.log(`  ${m.label} won by ${winners.map(nameOf).join(', ')} (${m.wins.join('-')})`);
+  pvp.match = null;
+
+  if (pvp.kind === 'bracket') {
+    const b = pvp.bracket, cur = b.rounds[b.ri][b.mi];
+    cur.winner = winners[0]; cur.wins = m.wins.slice();
+    pvp.elim.push(...losers);
+    advanceWinner(winners[0]);
+    b.mi++;
+    broadcast(pvpState());
+    later(GAP_MATCH, nextBracketMatch);
+  } else {
+    later(GAP_MATCH, finishPvp);
+  }
+}
+/** Someone in the live match vanished. Award, reshape, or bail out. */
+function handleMatchDropout() {
+  const m = pvp && pvp.match;
+  if (!m) return;
+  m.live = false;
+  const left = [0, 1].map(side => m.ids.filter(id => m.team[id] === side && clients.has(id)));
+  if (!left[0].length && !left[1].length) { pvp.match = null; finishPvp(); return; }
+  if (!left[0].length || !left[1].length) {
+    const w = left[0].length ? 0 : 1;
+    m.wins[w] = pvp.target;
+    broadcast({ t: 'rres', win: w, wins: m.wins, reason: 'forfeit' });
+    later(1600, () => { if (pvp && pvp.match === m) endMatch(); });
+    return;
+  }
+  m.ids = m.ids.filter(id => clients.has(id));       // teams: play on a man down
+  later(900, () => { if (pvp && pvp.match === m) beginRound(); });
+}
+
+function finishPvp() {
+  if (!pvp) return;
+  clearTimers();
+  const kind = pvp.kind, teamWins = pvp.teamWins.slice(), champion = pvp.champion || 0;
+  if (kind === 'bracket') {
+    const order = [];
+    if (champion && clients.has(champion)) order.push(champion);
+    for (let i = pvp.elim.length - 1; i >= 0; i--) if (!order.includes(pvp.elim[i])) order.push(pvp.elim[i]);
+    for (const c of players()) if (!order.includes(c.id)) order.push(c.id);
+    standings = order.map((id, i) => {
+      const c = clients.get(id);
+      return { place: i + 1, id, name: c ? c.name : '(left)', team: -1,
+               frags: c ? c.frags : 0, deaths: c ? c.deaths : 0 };
+    });
+  } else {
+    standings = players().slice()
+      .sort((a, b) => (b.frags - a.frags) || (a.deaths - b.deaths))
+      .map((c, i) => ({ place: i + 1, id: c.id, name: c.name, team: c.team ? 1 : 0,
+                        frags: c.frags, deaths: c.deaths }));
+  }
+  phase = 'results'; resultKind = kind; pvp = null;
+  lastResults = { t: 'results', kind, standings, teamWins, champion,
+                  championName: champion ? nameOf(champion) : '' };
+  broadcast(lastResults);
+  pushRoster();
+  console.log('tournament over ->', standings.map(s => `${s.place}. ${s.name}`).join('  |  '));
+}
+
+function backToLobby() {
+  clearTimers();
+  phase = 'lobby'; standings = []; pvp = null; lastResults = null;
+  for (const c of clients.values()) resetScores(c);
   broadcast({ t: 'lobby' });
   pushRoster();
 }
 
+// ------------------------------------------------------------------ clients
 function attach(socket) {
   const id = nextId++;
   const slot = freeSlot();
   const c = {
-    id, socket, slot, racer: slot >= 0, name: 'tank' + id, ready: false,
-    level: 0, score: 0, lives: 3, out: false, done: false, grid: null, snap: null, alive: true,
+    id, socket, slot, name: 'tank' + id, ready: false, team: slot >= 0 ? slot % 2 : 0,
+    level: 0, score: 0, lives: 3, out: false, done: false, frags: 0, deaths: 0,
+    grid: null, snap: null, alive: true,
     raw(frame) { if (!c.alive) return; try { socket.write(frame); } catch (e) { drop(); } },
     send(obj) { c.raw(encodeFrame(JSON.stringify(obj))); }
   };
@@ -197,7 +451,10 @@ function attach(socket) {
     try { socket.destroy(); } catch (e) {}
     broadcast({ t: 'bye', id });
     pushRoster();
-    maybeFinish();
+    // an empty room must not hand the next group somebody else's leftover results
+    if (!clients.size) { clearTimers(); phase = 'lobby'; pvp = null; standings = []; lastResults = null; format = 'race'; }
+    else if (phase === 'racing') maybeFinishRace();
+    else if (phase === 'pvp' && pvp) onPvpDrop(id);
     console.log(`- ${c.name} left (${clients.size} connected)`);
   }
 
@@ -214,43 +471,72 @@ function attach(socket) {
   socket.on('close', drop);
 }
 
+function onPvpDrop(id) {
+  if (pvp.match && pvp.match.ids.includes(id)) { handleMatchDropout(); return; }
+  if (players().length < 2) { finishPvp(); return; }
+  if (pvp.arenaHost === id) {
+    // physics owner vanished — hand the arena to the new host and replay the round
+    pvp.arenaHost = hostId();
+    if (pvp.match && pvp.match.live) { pvp.match.live = false; later(900, beginRound); }
+    else broadcast(pvpState());
+  }
+}
+
 function handle(c, m) {
   switch (m.t) {
     case 'hello': {
       c.name = String(m.name || c.name).slice(0, 12).replace(/[^\x20-\x7e]/g, '') || ('tank' + c.id);
-      c.send({ t: 'welcome', id: c.id, slot: c.slot, racer: c.racer, phase, seed,
+      c.send({ t: 'welcome', id: c.id, slot: c.slot, racer: inPlay(c), phase, format, seed,
                totalLevels: TOTAL_LEVELS, hostId: hostId(),
-               players: rosterMsg().players, standings });
-      // catch a late joiner up on everyone's current arena
+               players: rosterMsg().players, standings, resultKind,
+               results: phase === 'results' ? lastResults : null });
       if (phase === 'racing') {
+        // catch a late joiner up on everyone's current arena
         for (const o of clients.values()) {
           if (o.id === c.id) continue;
           if (o.grid) c.send({ t: 'grid', id: o.id, level: o.level, g: o.grid });
           if (o.snap) c.send(Object.assign({}, o.snap, { t: 's', id: o.id }));
         }
+      } else if (phase === 'pvp' && pvp) {
+        c.send(pvpState());
+        if (pvp.roundMsg && pvp.match && pvp.match.live) c.send(pvp.roundMsg);
       }
       pushRoster();
-      console.log(`+ ${c.name} joined as ${c.racer ? 'racer slot ' + c.slot : 'spectator'} (${clients.size} connected)`);
+      console.log(`+ ${c.name} joined as ${inPlay(c) ? 'player slot ' + c.slot : 'spectator'} (${clients.size} connected)`);
       break;
     }
     case 'ready':
       c.ready = !!m.v; pushRoster();
       break;
+    case 'format':
+      // allowed on the results screen too, so the next tournament can be a
+      // different shape without a round trip through the lobby
+      if (c.id === hostId() && phase !== 'racing' && phase !== 'pvp' && FORMATS.includes(m.v)) {
+        format = m.v; pushRoster();
+      }
+      break;
+    case 'team':
+      if (phase === 'lobby') { c.team = m.v ? 1 : 0; pushRoster(); }
+      break;
     case 'start':
-      if (c.id === hostId() && phase !== 'racing') startRace();
+      if (c.id !== hostId() || phase === 'racing' || phase === 'pvp') break;
+      if (format === 'race') startRace();
+      else if (!startPvp(format)) c.send({ t: 'note', msg: 'need at least 2 players for that', color: '#ff6b6b' });
       break;
     case 'lobby':
       if (c.id === hostId() && phase === 'results') backToLobby();
       break;
+
+    // ---- race relay
     case 'grid':
-      if (!c.racer) break;
+      if (!inPlay(c) || phase !== 'racing') break;
       c.grid = String(m.g || '').slice(0, 4096);
       c.level = m.level | 0;
       broadcast({ t: 'grid', id: c.id, level: c.level, g: c.grid }, c.id);
       pushRoster();
       break;
     case 's': {
-      if (!c.racer) break;
+      if (!inPlay(c) || phase !== 'racing') break;
       c.level = m.l | 0; c.score = m.sc | 0; c.lives = m.lv | 0;
       const snap = { l: c.level, sc: c.score, lv: c.lives, tk: m.tk || [], bl: m.bl || [], mn: m.mn || [] };
       c.snap = snap;
@@ -261,17 +547,43 @@ function handle(c, m) {
       break;
     }
     case 'out':
-      if (!c.racer) break;
+      if (!inPlay(c) || phase !== 'racing') break;
       c.out = true; c.level = m.level | 0; c.score = m.score | 0;
       broadcast({ t: 'eliminated', id: c.id, level: c.level, score: c.score });
-      pushRoster(); maybeFinish();
+      pushRoster(); maybeFinishRace();
       break;
     case 'done':
-      if (!c.racer) break;
+      if (!inPlay(c) || phase !== 'racing') break;
       c.done = true; c.level = m.level | 0; c.score = m.score | 0;
       broadcast({ t: 'finished', id: c.id, level: c.level, score: c.score });
-      pushRoster(); maybeFinish();
+      pushRoster(); maybeFinishRace();
       break;
+
+    // ---- pvp relay
+    case 'i': {                                   // a player's controls -> the arena host
+      if (phase !== 'pvp' || !pvp) break;
+      const h = clients.get(pvp.arenaHost);
+      if (h && h.id !== c.id) h.send({ t: 'i', id: c.id, mx: m.mx, my: m.my, a: m.a, f: m.f, mc: m.mc });
+      break;
+    }
+    case 'w':                                     // the arena host's world -> everyone
+      if (phase !== 'pvp' || !pvp || c.id !== pvp.arenaHost) break;
+      pvp.lastW = m;
+      broadcast(Object.assign({ t: 'w' }, m), c.id);
+      break;
+    case 'rend':
+      if (phase !== 'pvp' || !pvp) break;
+      onRoundEnd(c.id, m.win, m.reason);
+      break;
+    case 'frag': {
+      if (phase !== 'pvp' || !pvp || c.id !== pvp.arenaHost) break;
+      const v = clients.get(m.v), k = clients.get(m.k);
+      if (v) v.deaths++;
+      if (k && k !== v) k.frags++;
+      broadcast({ t: 'frag', v: m.v, k: m.k });
+      pushRoster();
+      break;
+    }
   }
 }
 
@@ -289,14 +601,15 @@ function ips() {
 server.listen(PORT, () => {
   const bar = '='.repeat(58);
   console.log('\n' + bar);
-  console.log('  TANK SLOP  —  LAN race server');
+  console.log('  TANK SLOP  —  LAN server');
   console.log(bar);
   console.log('  you:              http://localhost:' + PORT);
   for (const i of ips()) console.log(`  friends (${i.name}):`.padEnd(20) + `http://${i.addr}:${PORT}`);
   console.log(bar);
-  console.log('  4 racers max, extra connections join as spectators.');
-  console.log('  Everyone runs the same seeded levels — first to clear 20 wins.');
-  console.log('  Ctrl-C to shut it down.\n');
+  console.log('  RACE     4 racers, own runs, same seeded levels.');
+  console.log('  BRACKET  up to 8 players, single-elim 1v1, first to 3 rounds.');
+  console.log('  TEAMS    up to 8 players, blue vs red, first to 5 rounds.');
+  console.log('  The host picks the format in the lobby. Ctrl-C to shut it down.\n');
 });
 server.on('error', (e) => {
   if (e.code === 'EADDRINUSE') { console.error(`port ${PORT} is busy — try: node server.js ${PORT + 1}`); process.exit(1); }
